@@ -89,7 +89,7 @@ func NewServer(ctx context.Context, opts Options) (*Server, error) {
 		return nil, fmt.Errorf("generate session token: %w", err)
 	}
 	if opts.Version == "" {
-		opts.Version = "1.1.1"
+		opts.Version = "1.1.2"
 	}
 	wd := watchdog.NewEngine(watchdog.Config{
 		DataDir:  opts.DataDir,
@@ -120,7 +120,17 @@ func (s *Server) StopWatchdog() { s.wd.Stop() }
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/", s.handleIndex)
 	sub, _ := fs.Sub(staticFS, "static")
-	s.mux.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.FS(sub))))
+	fileServer := http.StripPrefix("/static/", http.FileServer(http.FS(sub)))
+	s.mux.HandleFunc("/static/", func(w http.ResponseWriter, r *http.Request) {
+		switch strings.ToLower(filepath.Ext(r.URL.Path)) {
+		case ".js":
+			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		case ".css":
+			w.Header().Set("Content-Type", "text/css; charset=utf-8")
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		fileServer.ServeHTTP(w, r)
+	})
 
 	// Read-only GET endpoints
 	s.mux.HandleFunc("/api/status", s.handleStatus)
