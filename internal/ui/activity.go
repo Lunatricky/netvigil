@@ -120,7 +120,7 @@ type statusRecorder struct {
 func (r *statusRecorder) WriteHeader(c int) { r.code = c; r.ResponseWriter.WriteHeader(c) }
 
 // Long tasks record themselves; everything else is logged generically.
-var longTaskPaths = map[string]bool{"/api/scan/local": true, "/api/scan/net": true, "/api/intel/update": true, "/api/watchdog/tick": true}
+var longTaskPaths = map[string]bool{"/api/scan/local": true, "/api/scan/net": true, "/api/intel/update": true, "/api/watchdog/tick": true, "/api/oscontrols/toggle": true, "/api/oscontrols/revert": true}
 
 var actionLabels = map[string]string{
 	"/api/baseline/save": "Save baseline", "/api/baseline/diff": "Baseline diff",
@@ -129,6 +129,7 @@ var actionLabels = map[string]string{
 	"/api/action/kill": "Kill process", "/api/action/block-ip": "Firewall block IP", "/api/action/block-port": "Firewall block port",
 	"/api/watchdog/start": "Start watchdog", "/api/watchdog/stop": "Stop watchdog",
 	"/api/watchdog/ack": "Acknowledge alerts", "/api/watchdog/accept-baseline": "Accept into baseline",
+	"/api/oscontrols/open-settings": "Open OS Settings",
 }
 
 func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {

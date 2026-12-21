@@ -178,6 +178,8 @@ function renderFindings() {
       : '';
 
     const actions = [];
+    const osCtrlId = findingOSControlID(f);
+    if (osCtrlId) actions.push('<button class="btn btn-primary btn-sm" onclick="manageOSControl(\'' + esc(osCtrlId) + '\')">Manage in OS Controls</button>');
     if (t.sha256 && t.path && !f.allowlisted) {
       actions.push('<button class="btn btn-sm" onclick="trustBinary(' + idx + ', this)">Trust (Pin SHA-256)</button>');
     }
@@ -637,7 +639,175 @@ window.jumpToTopFinding = function() {
   first.parentElement.classList.add('flash'); setTimeout(() => first.parentElement.classList.remove('flash'), 1500);
 };
 
+
+// ---------- v1.3.0 OS Controls & Change History ----------
+let OS_CONTROLS = { controls: [], history: [], platform: '' };
+
+function findingOSControlID(f) {
+  const p = f.provenance || {};
+  if (p.os_control_id) return p.os_control_id;
+  const t = f.target || {};
+  const port = t.port || 0;
+  const os = (STATE && STATE.os) || OS_CONTROLS.platform || '';
+  if (port === 3389 && os === 'windows') return 'rdp';
+  if (port === 445) return os === 'linux' ? 'samba' : (os === 'windows' ? 'smb' : '');
+  if ((port === 5985 || port === 5986) && os === 'windows') return 'winrm';
+  if ((port === 1900 || port === 3702 || port === 5357) && os === 'windows') return 'netdiscovery';
+  if (port === 22 && (os === 'windows' || os === 'linux')) return 'ssh';
+  if (port === 5353 && os === 'linux') return 'avahi';
+  if (port === 631 && os === 'linux') return 'cups';
+  return '';
+}
+
+async function loadOSControls() {
+  const res = await fetch('/api/oscontrols', { cache: 'no-store' });
+  if (!res.ok) throw new Error('GET /api/oscontrols failed: HTTP ' + res.status);
+  OS_CONTROLS = await res.json();
+  renderOSControls();
+  return OS_CONTROLS;
+}
+
+function renderOSControls() {
+  const ctrls = OS_CONTROLS.controls || [];
+  const hist = OS_CONTROLS.history || [];
+  const enabledCount = ctrls.filter(c => c.status === 'enabled').length;
+  const badge = document.getElementById('osCtrlBadge');
+  if (badge) {
+    badge.textContent = String(enabledCount);
+    badge.classList.toggle('hidden', enabledCount === 0);
+  }
+  const grid = document.getElementById('osControlsGrid');
+  if (grid) {
+    if (!ctrls.length) {
+      grid.innerHTML = '<div class="card"><div class="muted">No OS controls available for this platform.</div></div>';
+    } else {
+      grid.innerHTML = ctrls.map(c => {
+        const isOn = c.status === 'enabled';
+        const isNA = c.status === 'not_installed';
+        const pillCls = isOn ? 'st-on' : (c.status === 'disabled' ? 'st-off' : 'st-na');
+        const pillLbl = isOn ? 'ENABLED' : (c.status === 'disabled' ? 'DISABLED' : (isNA ? 'NOT INSTALLED' : 'UNKNOWN'));
+        const cmd = isOn ? (c.disable_cmd || '') : (c.enable_cmd || '');
+        const toggleBtn = isNA ? '' : (
+          '<button class="btn btn-sm ' + (isOn ? 'btn-danger' : 'btn-primary') + '"' +
+          (adminNeeded() ? ' title="Requires Administrator — NetVigil is not running elevated"' : '') +
+          ' onclick="toggleOSControl(\'' + esc(c.id) + '\',' + (!isOn) + ',this)">' +
+          (isOn ? 'Disable' : 'Re-enable') +
+          (adminNeeded() ? ' <span class="admin-req">🛡</span>' : '') +
+          '</button>'
+        );
+        const settingsBtn = c.settings_uri
+          ? '<button class="btn btn-sm" onclick="openOSSettings(\'' + esc(c.id) + '\',this)">Open OS Settings</button>'
+          : '';
+        const copyBtn = cmd
+          ? '<button class="btn btn-sm" onclick="copyOSCmd(\'' + esc(c.id) + '\')">Copy Command</button>'
+          : '';
+        return '<div class="os-card" id="osctrl-' + esc(c.id) + '">' +
+          '<div class="os-head">' +
+            '<div><strong>' + esc(c.title) + '</strong> <span class="badge b-tag mono">' + esc(c.ports) + '</span></div>' +
+            '<span class="badge ' + pillCls + '">' + pillLbl + '</span>' +
+          '</div>' +
+          '<p class="os-summary">' + esc(c.summary) + '</p>' +
+          '<p class="muted os-impact">' + esc(c.impact) + '</p>' +
+          (c.detail ? '<div class="kv mono os-detail">' + esc(c.detail) + '</div>' : '') +
+          '<div class="action-row">' + toggleBtn + settingsBtn + copyBtn + '</div>' +
+        '</div>';
+      }).join('');
+    }
+  }
+
+  const hlist = document.getElementById('osHistoryList');
+  if (hlist) {
+    if (!hist.length) {
+      hlist.innerHTML = '<div class="muted">No OS control toggles or NetVigil firewall blocks recorded yet.</div>';
+    } else {
+      hlist.innerHTML = hist.map(h => {
+        const when = h.timestamp ? new Date(h.timestamp).toLocaleString() : '';
+        const kindLbl = h.kind === 'firewall_block' ? 'Firewall Block' : 'OS Control';
+        const revLbl = h.kind === 'firewall_block' ? 'Revert (Unblock)' : 'Revert';
+        const statusPill = h.reverted
+          ? '<span class="badge st-na">Reverted</span>'
+          : '<span class="badge st-on">Active</span>';
+        const revBtn = h.reverted ? '' : (
+          '<button class="btn btn-sm btn-primary"' +
+          (adminNeeded() ? ' title="Requires Administrator — NetVigil is not running elevated"' : '') +
+          ' onclick="revertChange(\'' + esc(h.id) + '\',this)">' + revLbl +
+          (adminNeeded() ? ' <span class="admin-req">🛡</span>' : '') +
+          '</button>'
+        );
+        return '<div class="hist-item">' +
+          '<div class="hist-main">' +
+            '<div><span class="badge b-tag">' + kindLbl + '</span> ' + statusPill + ' <strong>' + esc(h.label) + '</strong></div>' +
+            '<div class="muted mono">' + esc(when) + ' · target: ' + esc(h.target_id) +
+              (h.previous_state ? ' (' + esc(h.previous_state) + ' → ' + esc(h.new_state) + ')' : '') +
+            '</div>' +
+          '</div>' +
+          '<div class="hist-actions">' + revBtn + '</div>' +
+        '</div>';
+      }).join('');
+    }
+  }
+}
+
+window.copyOSCmd = function(id) {
+  const c = (OS_CONTROLS.controls || []).find(x => x.id === id);
+  if (!c) return;
+  const cmd = c.status === 'enabled' ? (c.disable_cmd || c.enable_cmd) : (c.enable_cmd || c.disable_cmd);
+  if (cmd) copyToClipboard(cmd);
+};
+
+window.toggleOSControl = function(id, enable, btn) {
+  const verb = enable ? 'Enabling…' : 'Disabling…';
+  return runAction(btn, verb, async () => {
+    const r = await apiPost('/api/oscontrols/toggle', { id, enable });
+    if (r.controls) OS_CONTROLS.controls = r.controls;
+    if (r.history) OS_CONTROLS.history = r.history;
+    renderOSControls();
+    return (r.change && r.change.label) || ((enable ? 'Enabled ' : 'Disabled ') + id);
+  }, { tracked: true, title: (enable ? 'Enable ' : 'Disable ') + id });
+};
+
+window.openOSSettings = function(id, btn) {
+  return runAction(btn, 'Opening…', async () => {
+    const r = await apiPost('/api/oscontrols/open-settings', { id });
+    return r.message || 'Opened OS Settings';
+  });
+};
+
+window.revertChange = function(changeId, btn) {
+  return runAction(btn, 'Reverting…', async () => {
+    const r = await apiPost('/api/oscontrols/revert', { change_id: changeId });
+    if (r.controls) OS_CONTROLS.controls = r.controls;
+    if (r.history) OS_CONTROLS.history = r.history;
+    renderOSControls();
+    return 'Reverted change ' + changeId;
+  }, { tracked: true, title: 'Revert change' });
+};
+
+window.manageOSControl = async function(id) {
+  const tabBtn = document.querySelector('.tab[data-tab="oscontrols"]');
+  if (tabBtn) tabBtn.click();
+  if (!OS_CONTROLS.controls || !OS_CONTROLS.controls.length) {
+    try { await loadOSControls(); } catch (e) { showToast(e.message, 'error'); }
+  }
+  const el = document.getElementById('osctrl-' + id);
+  if (!el) { showToast('Control ' + id + ' is not available on this OS', 'info'); return; }
+  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  el.classList.add('flash');
+  setTimeout(() => el.classList.remove('flash'), 1600);
+};
+
+on('btnRefreshOSControls', btn => runAction(btn, 'Refreshing…', async () => {
+  const d = await loadOSControls();
+  const n = (d.controls || []).filter(c => c.status === 'enabled').length;
+  return 'OS Controls refreshed (' + n + ' enabled)';
+}));
+
+document.querySelectorAll('.tab[data-tab="oscontrols"]').forEach(b => b.addEventListener('click', () => {
+  loadOSControls().catch(e => showToast(e.message, 'error'));
+}));
+
 refresh().then(() => {
+  loadOSControls().catch(() => {});
   if (STATE && STATE.active_task && STATE.active_task.running) {
     // A task started elsewhere (other tab / CLI watchdog) — follow it.
     POLL_TIMER = setInterval(async () => {

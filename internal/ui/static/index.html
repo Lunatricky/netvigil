@@ -12,7 +12,7 @@
   <header class="topbar">
     <div class="brand">
       <h1>netvigil</h1>
-      <span class="pill" id="verPill">v1.2.0</span>
+      <span class="pill" id="verPill">v1.3.0</span>
       <span class="muted" id="hostMeta"></span>
     </div>
     <div class="toolbar">
@@ -48,6 +48,7 @@
     <button class="tab" data-tab="lan">LAN Devices</button>
     <button class="tab" data-tab="watchdog">Watchdog <span class="badge-dot hidden" id="wdBadge">0</span></button>
     <button class="tab" data-tab="trust">Allowlist &amp; Dev Folders</button>
+    <button class="tab" data-tab="oscontrols">OS Controls <span class="badge-dot hidden" id="osCtrlBadge">0</span></button>
   </nav>
 
   <!-- TAB 1: OVERVIEW & FINDINGS -->
@@ -154,6 +155,23 @@
         <p class="muted">Exact binary pins. Filename-only allowlisting is strictly prohibited.</p>
         <div id="allowlistList"></div>
       </div>
+    </div>
+  </section>
+
+  <!-- TAB 6: OS CONTROLS -->
+  <section id="tab-oscontrols" class="panel hidden">
+    <div class="section-head">
+      <div>
+        <h2>OS Network Controls</h2>
+        <p class="muted">Inspect and toggle built-in OS network features using official OS-native settings instead of ad-hoc firewall rules. Every change is logged below with one-click revert.</p>
+      </div>
+      <button class="btn btn-primary" id="btnRefreshOSControls">Refresh Status</button>
+    </div>
+    <div id="osControlsGrid" class="os-grid"></div>
+    <div id="osHistorySection" class="card" style="margin-top:16px">
+      <h3>Change History &amp; Revert</h3>
+      <p class="muted" style="margin:4px 0 12px">Recorded OS control toggles and NetVigil firewall port blocks (saved in <code>changes.jsonl</code>).</p>
+      <div id="osHistoryList" class="hist-list"></div>
     </div>
   </section>
 </div>

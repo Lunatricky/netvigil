@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"netvigil/internal/intel"
 	"netvigil/internal/local"
 	"netvigil/internal/network"
+	"netvigil/internal/oscontrols"
 	"netvigil/internal/report"
 	"netvigil/internal/score"
 	"netvigil/internal/watchdog"
@@ -89,7 +91,7 @@ func NewServer(ctx context.Context, opts Options) (*Server, error) {
 		return nil, fmt.Errorf("generate session token: %w", err)
 	}
 	if opts.Version == "" {
-		opts.Version = "1.2.0"
+		opts.Version = "1.3.0"
 	}
 	wd := watchdog.NewEngine(watchdog.Config{
 		DataDir:  opts.DataDir,
@@ -137,6 +139,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/info", s.handleInfo)
 	s.mux.HandleFunc("/api/state", s.handleInfo)
 	s.mux.HandleFunc("/api/activity", s.handleActivity)
+	s.mux.HandleFunc("/api/oscontrols", s.handleOSControlsList)
 	s.mux.HandleFunc("/api/export/html", s.handleExportHTML)
 	s.mux.HandleFunc("/api/export/json", s.handleExportJSON)
 
@@ -158,6 +161,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/watchdog/tick", s.requirePOSTCSRF(s.handleWatchdogTick))
 	s.mux.HandleFunc("/api/watchdog/ack", s.requirePOSTCSRF(s.handleWatchdogAck))
 	s.mux.HandleFunc("/api/watchdog/accept-baseline", s.requirePOSTCSRF(s.handleWatchdogAccept))
+	s.mux.HandleFunc("/api/oscontrols/toggle", s.requirePOSTCSRF(s.handleOSControlsToggle))
+	s.mux.HandleFunc("/api/oscontrols/open-settings", s.requirePOSTCSRF(s.handleOSControlsOpenSettings))
+	s.mux.HandleFunc("/api/oscontrols/revert", s.requirePOSTCSRF(s.handleOSControlsRevert))
 }
 
 func (s *Server) requirePOSTCSRF(next http.HandlerFunc) http.HandlerFunc {
@@ -678,7 +684,25 @@ func (s *Server) handleBlockPort(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, ActionResult{OK: true, Message: "Preview only", Command: displayCmd})
 		return
 	}
-	writeJSON(w, http.StatusOK, ExecuteFirewallCommand(r.Context(), displayCmd, argv))
+	res := ExecuteFirewallCommand(r.Context(), displayCmd, argv)
+	if res.OK {
+		revertHint := ""
+		if runtime.GOOS == "windows" {
+			p := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(body.Proto), "6"))
+			if p != "tcp" && p != "udp" {
+				p = "tcp"
+			}
+			revertHint = fmt.Sprintf("Remove-NetFirewallRule -DisplayName 'netvigil-block-port-%d-%s'", body.Port, p)
+		} else {
+			p := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(body.Proto), "6"))
+			if p != "tcp" && p != "udp" {
+				p = "tcp"
+			}
+			revertHint = fmt.Sprintf("sudo ufw delete deny %d/%s", body.Port, p)
+		}
+		_, _ = oscontrols.RecordFirewallBlock(s.opts.DataDir, body.Port, body.Proto, revertHint)
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleWatchdogStart(w http.ResponseWriter, r *http.Request) {

@@ -19,7 +19,7 @@ func TestIndexScriptTagAndJSContentType(t *testing.T) {
 	if strings.Contains(html, "<\\/script>") {
 		t.Error("index.html contains escaped <\\/script>")
 	}
-	if !strings.Contains(html, "adminBanner") || !strings.Contains(html, "v1.2.0") {
+	if !strings.Contains(html, "adminBanner") || !strings.Contains(html, "v1.3.0") {
 		t.Error("index.html missing admin banner or version")
 	}
 	rr = httptest.NewRecorder()

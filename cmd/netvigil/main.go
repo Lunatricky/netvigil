@@ -25,7 +25,7 @@ import (
 	"netvigil/internal/watchdog"
 )
 
-const version = "1.2.0"
+const version = "1.3.0"
 
 func defaultDataDir() string {
 	home, err := os.UserHomeDir()

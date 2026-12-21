@@ -13,6 +13,7 @@ import (
 
 	"netvigil/internal/allowlist"
 	"netvigil/internal/intel"
+	"netvigil/internal/oscontrols"
 	"netvigil/internal/score"
 )
 
@@ -673,6 +674,9 @@ func EvaluateLocalWithOptions(procs []Process, sockets []Socket, persistence []P
 			prov.User = s.User
 		}
 		prov.RemediationCmds = append(prov.RemediationCmds, buildPortBlockCmd(s.LocalPort, s.Protocol))
+		if cid := oscontrols.ControlForFinding(s.LocalPort, s.Protocol, proc.ServiceName, rp.Name); cid != "" {
+			prov.OSControlID = cid
+		}
 
 		sigs := []score.Signal{
 			{
