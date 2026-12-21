@@ -66,6 +66,7 @@ async function refresh() {
   STATE = await res.json();
   try { renderAll(); } catch (e) { showToast('Render error: ' + e.message, 'error'); console.error(e); }
   renderActivity(STATE.active_task, STATE.recent_activity);
+  renderAdmin();
 }
 
 function renderAll() {
@@ -83,7 +84,7 @@ function renderAll() {
 function renderSummary() {
   const s = (STATE.report && STATE.report.summary) || { max_risk:0, critical:0, high:0, medium:0, low:0, info:0, allowlisted:0 };
   document.getElementById('summaryCards').innerHTML =
-    '<div class="card"><div class="num">' + s.max_risk + '</div><div class="lbl">Max Risk</div></div>' +
+    '<div class="card card-click" title="Highest risk score of any finding (0–100). Click to jump to the top finding." onclick="jumpToTopFinding()"><div class="num">' + s.max_risk + '<span class="muted small"> / 100</span></div><div class="lbl">Max Risk ↗</div></div>' +
     '<div class="card c-critical"><div class="num">' + s.critical + '</div><div class="lbl">Critical</div></div>' +
     '<div class="card c-high"><div class="num">' + s.high + '</div><div class="lbl">High</div></div>' +
     '<div class="card c-medium"><div class="num">' + s.medium + '</div><div class="lbl">Medium</div></div>' +
@@ -105,6 +106,43 @@ function parentFolder(p) {
   const norm = p.replace(/\\/g, '/');
   const idx = norm.lastIndexOf('/');
   return idx > 0 ? norm.slice(0, idx) : '';
+}
+
+
+function sigBadge(p) {
+  const st = p.signature_status || '';
+  if (!st) return '';
+  if (/^valid$/i.test(st)) return '<span class="badge sig-ok">Signed · ' + esc(p.publisher || 'verified publisher') + '</span>';
+  if (/notsigned/i.test(st)) return '<span class="badge sig-warn">Unsigned</span>';
+  if (/hashmismatch|nottrusted|incompatible|notsupported/i.test(st)) return '<span class="badge sig-bad">Invalid Signature (' + esc(st) + ')</span>';
+  return '<span class="badge sig-warn">Signature: ' + esc(st) + '</span>';
+}
+function kvRow(label, val, mono) { return val ? '<div class="kv' + (mono ? ' mono' : '') + '"><span>' + label + ':</span> ' + val + '</div>' : ''; }
+function fmtWhen(at, age) { if (!at) return ''; let d = at; try { d = new Date(at).toLocaleString(); } catch (e) {} return esc(d) + (age ? ' <span class="muted">(' + esc(age) + ')</span>' : ''); }
+function whereItCameFrom(f, p, t, motwHtml) {
+  const rows = [
+    sigBadge(p) ? '<div class="kv">' + sigBadge(p) + (p.signed_at ? ' <span class="muted">timestamped ' + esc(new Date(p.signed_at).toLocaleDateString()) + '</span>' : '') + '</div>' : '',
+    kvRow('Service', p.service_display_name ? esc(p.service_display_name) + (p.service_description ? ' — <span class="muted">' + esc(p.service_description) + '</span>' : '') + (p.service_start_mode ? ' <span class="badge b-tag">' + esc(p.service_start_mode) + '</span>' : '') : ''),
+    kvRow('Description', esc(p.file_description || '')),
+    kvRow('Product', esc([p.product_name, p.file_version].filter(Boolean).join(' · '))),
+    kvRow('Vendor', esc(p.vendor || '')),
+    kvRow('Installed / Created', fmtWhen(p.file_created_at, p.file_created_age)),
+    kvRow('Built / Modified', fmtWhen(p.file_modified_at, p.file_modified_age)),
+    kvRow('Origin Location', esc(p.origin_location || '')),
+    motwHtml,
+    kvRow('Persistence', p.persistence_triggers && p.persistence_triggers.length ? esc(p.persistence_triggers.join('; ')) : '', true),
+    kvRow('Signer / Package', esc(p.package_or_signer || '')),
+    kvRow('Threat Intel', p.intel_feed ? esc(p.intel_feed + ' (' + (p.intel_indicator || '') + ')') : ''),
+    kvRow('MAC / Vendor', p.mac ? esc(p.mac + (p.oui_vendor ? ' (' + p.oui_vendor + ')' : '')) : '', true),
+    kvRow('Reverse DNS', esc(p.reverse_dns || ''), true),
+    kvRow('Banner', esc(p.banner || ''), true),
+    t.sha256 ? '<div class="kv mono"><span>SHA-256:</span> ' + esc(t.sha256) + ' <a href="https://www.virustotal.com/gui/file/' + encodeURIComponent(t.sha256) + '" target="_blank" rel="noopener">VirusTotal ↗</a></div>' : ''
+  ].filter(Boolean);
+  let note = p.origin_note || '';
+  if (!note && rows.length === 0) {
+    note = f.category === 'lan' || t.ip ? 'Remote device on your network — NetVigil can only see what it exposes (ports, banner, MAC vendor).' : 'No binary metadata available for this item — run NetVigil as Administrator for full path, signature, and hash.';
+  }
+  return '<div class="box"><h4>Where It Came From</h4>' + rows.join('') + (note ? '<div class="kv origin-note">ℹ ' + esc(note) + '</div>' : '') + '</div>';
 }
 
 function renderFindings() {
@@ -191,22 +229,13 @@ function renderFindings() {
             (t.path ? '<div class="kv mono"><span>Path:</span> ' + esc(t.path) + '</div>' : '') +
             (t.cmdline ? '<div class="kv mono"><span>CmdLine:</span> ' + esc(t.cmdline) + '</div>' : '') +
           '</div>' +
-          '<div class="box"><h4>Where It Came From</h4>' +
-            (p.origin_location ? '<div class="kv"><span>Origin Location:</span> ' + esc(p.origin_location) + '</div>' : '') +
-            motwHtml +
-            (p.persistence_triggers && p.persistence_triggers.length ? '<div class="kv mono"><span>Persistence:</span> ' + esc(p.persistence_triggers.join('; ')) + '</div>' : '') +
-            (p.package_or_signer ? '<div class="kv"><span>Signer / Package:</span> ' + esc(p.package_or_signer) + '</div>' : '') +
-            (p.intel_feed ? '<div class="kv"><span>Threat Intel:</span> ' + esc(p.intel_feed + ' (' + (p.intel_indicator || '') + ')') + '</div>' : '') +
-            (p.mac ? '<div class="kv mono"><span>MAC / Vendor:</span> ' + esc(p.mac + (p.oui_vendor ? ' (' + p.oui_vendor + ')' : '')) + '</div>' : '') +
-            (p.reverse_dns ? '<div class="kv mono"><span>Reverse DNS:</span> ' + esc(p.reverse_dns) + '</div>' : '') +
-            (p.banner ? '<div class="kv mono"><span>Banner:</span> ' + esc(p.banner) + '</div>' : '') +
-            (t.sha256 ? '<div class="kv mono"><span>SHA-256:</span> ' + esc(t.sha256) + '</div>' : '') +
-          '</div>' +
+          whereItCameFrom(f, p, t, motwHtml) +
         '</div>' +
         '<div class="action-row">' + actions.join('') + '</div>' +
       '</div></div>';
   }).join('');
   window._filteredFindings = filtered;
+  decorateAdmin();
 }
 
 function renderSockets() {
@@ -374,7 +403,7 @@ async function runAction(btn, busyLabel, fn, opts) {
     if (msg !== false) showToast((msg || 'Done') + (opts.tracked ? ' (' + secs + ')' : ''), opts.warn ? 'warn' : 'success');
   } catch (e) {
     if (opts.tracked) setBanner('error', (BUSY_TASK || busyLabel) + ' failed', e.message, 100, performance.now() - LOCAL_START);
-    showToast(e.message, 'error');
+    showToast(adminHint(e.message), 'error');
   } finally {
     if (opts.tracked) {
       clearInterval(POLL_TIMER); clearInterval(ELAPSED_TIMER); BUSY_TASK = null;
@@ -438,7 +467,7 @@ window.promptKill = function(idx) {
     cmd,
     async () => {
       const res = await apiPost('/api/action/kill', { pid: f.target.pid, path: f.target.path || '' });
-      if (!res.ok) throw new Error(res.message + (res.needs_elevation ? ' — run as admin: ' + res.command : ''));
+      if (!res.ok) throw new Error(adminHint(res.message + (res.needs_elevation ? ' (requires Administrator) — command: ' + res.command : '')));
       return res.message;
     });
 };
@@ -449,7 +478,7 @@ window.promptBlockIP = function(ip, btn) {
     openModal('Block Remote IP ' + ip + '?', 'This will add an outbound OS firewall block rule using the command below:', prev.command,
       async () => {
         const res = await apiPost('/api/action/block-ip', { ip, preview: false });
-        if (!res.ok) throw new Error(res.message + (res.needs_elevation ? ' — run as admin: ' + res.command : ''));
+        if (!res.ok) throw new Error(adminHint(res.message + (res.needs_elevation ? ' (requires Administrator) — command: ' + res.command : '')));
         return res.message;
       });
     return false;
@@ -462,7 +491,7 @@ window.promptBlockPort = function(port, proto, btn) {
     openModal('Block Local Port ' + port + '/' + proto + '?', 'This will add an inbound OS firewall block rule using the command below:', prev.command,
       async () => {
         const res = await apiPost('/api/action/block-port', { port, protocol: proto, preview: false });
-        if (!res.ok) throw new Error(res.message + (res.needs_elevation ? ' — run as admin: ' + res.command : ''));
+        if (!res.ok) throw new Error(adminHint(res.message + (res.needs_elevation ? ' (requires Administrator) — command: ' + res.command : '')));
         return res.message;
       });
     return false;
@@ -566,6 +595,47 @@ on('btnAddTrustedDir', btn => runAction(btn, 'Adding…', async () => {
 }));
 document.querySelectorAll('a[href^="/api/export/"]').forEach(a => a.addEventListener('click', () => showToast('Downloading ' + a.textContent.trim() + '…', 'info')));
 on('recentToggle', () => document.getElementById('recentPanel').classList.toggle('open'));
+
+
+// ---------- Administrator awareness ----------
+function adminNeeded() { return STATE && STATE.is_admin === false; }
+function renderAdmin() {
+  const b = document.getElementById('adminBanner');
+  if (!b || !STATE) return;
+  const dismissed = sessionStorage.getItem('nv_admin_dismissed') === '1';
+  b.classList.toggle('hidden', !adminNeeded() || dismissed);
+  const c = document.getElementById('adminCmd');
+  if (c) c.textContent = STATE.admin_command || '';
+  decorateAdmin();
+}
+function decorateAdmin() {
+  if (!adminNeeded()) return;
+  document.querySelectorAll('button.btn-danger').forEach(btn => {
+    if (/Kill|Block/.test(btn.textContent) && !btn.dataset.adminNote) {
+      btn.dataset.adminNote = '1';
+      btn.title = 'Requires Administrator — NetVigil is not running elevated';
+      btn.insertAdjacentHTML('beforeend', ' <span class="admin-req">🛡</span>');
+    }
+  });
+}
+function adminHint(msg) {
+  if (adminNeeded() && /denied|elevat|admin|privilege|permission|not permitted|requires/i.test(msg)) {
+    return msg + ' — Run NetVigil as Administrator: click "Copy Admin Command" in the yellow banner at the top.';
+  }
+  return msg;
+}
+on('btnCopyAdmin', () => copyToClipboard((STATE && STATE.admin_command) || ''));
+on('btnDismissAdmin', () => { sessionStorage.setItem('nv_admin_dismissed', '1'); document.getElementById('adminBanner').classList.add('hidden'); showToast('Hidden for this session', 'info'); });
+window.jumpToTopFinding = function() {
+  document.querySelector('.tab[data-tab="overview"]').click();
+  document.querySelectorAll('.sev-btn').forEach(x => x.classList.toggle('active', x.dataset.sev === 'ALL'));
+  ACTIVE_SEV = 'ALL'; renderFindings();
+  const first = document.querySelector('.f-head');
+  if (!first) { showToast('No findings yet — run a scan first', 'info'); return; }
+  first.parentElement.classList.add('open');
+  first.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  first.parentElement.classList.add('flash'); setTimeout(() => first.parentElement.classList.remove('flash'), 1500);
+};
 
 refresh().then(() => {
   if (STATE && STATE.active_task && STATE.active_task.running) {

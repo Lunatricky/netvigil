@@ -24,7 +24,7 @@ func collectPlatform(ctx context.Context, hasher *HashCache, skipHash bool, repo
 	warnings = append(warnings, w1...)
 
 	report(45, "Hashing binaries, checking signatures & Mark-of-the-Web")
-	enrichWindowsSignatures(ctx, procs)
+	enrichWindowsMetadata(ctx, procs)
 
 	pidToName := make(map[int]string, len(procs))
 	for _, p := range procs {
@@ -197,55 +197,37 @@ func readWindowsProcessesFallback(ctx context.Context) []rules.Process {
 	return procs
 }
 
-func enrichWindowsSignatures(ctx context.Context, procs []rules.Process) {
+// enrichWindowsMetadata runs ONE batched PowerShell invocation for all unique
+// executable paths + Win32_Service rows (signature, version info, file times,
+// service display name/description). Failures never break the scan.
+func enrichWindowsMetadata(ctx context.Context, procs []rules.Process) {
 	seen := make(map[string]bool)
 	unique := make([]string, 0)
 	for _, p := range procs {
-		if p.ExePath == "" || seen[p.ExePath] {
+		k := strings.ToLower(p.ExePath)
+		if p.ExePath == "" || seen[k] {
 			continue
 		}
-		seen[p.ExePath] = true
+		seen[k] = true
 		unique = append(unique, p.ExePath)
 	}
-	if len(unique) == 0 {
-		return
-	}
-
 	pathsJSON, err := json.Marshal(unique)
 	if err != nil {
 		return
 	}
-	tctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	tctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	script := `$paths = [Console]::In.ReadToEnd() | ConvertFrom-Json; @(foreach ($p in $paths) { try { $s = Get-AuthenticodeSignature -LiteralPath $p -ErrorAction Stop; [PSCustomObject]@{ Path = $p; Status = [string]$s.Status; Signer = if ($s.SignerCertificate) { $s.SignerCertificate.Subject } else { '' }; Issuer = if ($s.SignerCertificate) { $s.SignerCertificate.Issuer } else { '' } } } catch { [PSCustomObject]@{ Path = $p; Status = 'Error'; Signer = ''; Issuer = '' } } }) | ConvertTo-Json -Compress`
-	cmd := exec.CommandContext(tctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
+	cmd := exec.CommandContext(tctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", winMetaScript)
 	cmd.Stdin = strings.NewReader(string(pathsJSON))
 	out, err := cmd.Output()
+	if err != nil && len(out) == 0 {
+		return
+	}
+	batch, err := ParseWinMetaBatch(out)
 	if err != nil {
 		return
 	}
-
-	type sigRow struct {
-		Path   string `json:"Path"`
-		Status string `json:"Status"`
-		Signer string `json:"Signer"`
-		Issuer string `json:"Issuer"`
-	}
-	var rows []sigRow
-	if err := unmarshalPSArray(out, &rows); err != nil {
-		return
-	}
-	byPath := make(map[string]sigRow, len(rows))
-	for _, r := range rows {
-		byPath[strings.ToLower(r.Path)] = r
-	}
-	for i := range procs {
-		if r, ok := byPath[strings.ToLower(procs[i].ExePath)]; ok {
-			procs[i].Signed = strings.EqualFold(r.Status, "Valid")
-			procs[i].Signer = r.Signer
-			procs[i].Issuer = r.Issuer
-		}
-	}
+	ApplyWinMeta(procs, batch, time.Now())
 }
 
 func readWindowsSockets(ctx context.Context, pidToName map[int]string) ([]rules.Socket, []string) {

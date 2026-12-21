@@ -56,6 +56,18 @@ func Run(ctx context.Context, opts Options, db *intel.Database) (*Result, error)
 		return nil, err
 	}
 
+	// File ages (all OSes) + known built-in OS process fallback.
+	now := time.Now()
+	for i := range procs {
+		p := &procs[i]
+		if p.ExePath != "" && p.Meta.FileModifiedAt == "" {
+			if fi, err := os.Stat(p.ExePath); err == nil {
+				p.Meta.SetFileTimes(fileCreated(fi), fi.ModTime(), now)
+			}
+		}
+		score.ApplyKnownOSFallback(p.PID, p.Name, p.ExePath, &p.Meta)
+	}
+
 	// Populate bind scope and user on sockets.
 	procByPID := make(map[int]rules.Process, len(procs))
 	for _, p := range procs {

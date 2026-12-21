@@ -113,3 +113,18 @@ a.ext:hover { text-decoration: underline; }
 .recent-list li { padding: 2px 0; }
 .recent-list li.bad { color: #fca5a5; }
 body { padding-bottom: 48px; }
+
+/* ---- v1.2.0 provenance + admin ---- */
+.sig-ok { background: #14532d; color: #bbf7d0; border: 1px solid #22c55e; }
+.sig-warn { background: #713f12; color: #fde68a; border: 1px solid #f59e0b; }
+.sig-bad { background: #7f1d1d; color: #fecaca; border: 1px solid #ef4444; }
+.origin-note { margin-top: 6px; padding: 6px 8px; border-radius: 6px; background: rgba(96,165,250,.12); color: #cbd5e1; }
+.admin-banner { display: flex; gap: 12px; align-items: center; justify-content: space-between; margin: 10px 0; padding: 10px 14px; border-radius: 10px; background: #422006; border: 1px solid #f59e0b; }
+.admin-banner code { display: block; margin-top: 6px; padding: 4px 8px; background: rgba(0,0,0,.35); border-radius: 6px; font-size: .8rem; word-break: break-all; }
+.admin-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.admin-req { font-size: .8em; opacity: .85; }
+.card-click { cursor: pointer; }
+.card-click:hover { outline: 2px solid #60a5fa; }
+.small { font-size: .55em; }
+.flash { animation: nvflash 1.5s ease; }
+@keyframes nvflash { 0%,60% { box-shadow: 0 0 0 3px #f59e0b; } 100% { box-shadow: none; } }

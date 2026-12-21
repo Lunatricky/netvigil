@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="netvigil-token" content="__NETVIGIL_TOKEN__">
+<title>netvigil — Security Dashboard</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <h1>netvigil</h1>
+      <span class="pill" id="verPill">v1.2.0</span>
+      <span class="muted" id="hostMeta"></span>
+    </div>
+    <div class="toolbar">
+      <button class="btn btn-primary" id="btnScanLocal" data-long>Scan Local</button>
+      <button class="btn btn-primary" id="btnScanNet" data-long>Scan LAN</button>
+      <button class="btn" id="btnUpdateIntel" data-long>Update Intel</button>
+      <button class="btn" id="btnSaveBase">Save Baseline</button>
+      <button class="btn" id="btnDiffBase">Diff Baseline</button>
+      <a class="btn" href="/api/export/html">Export HTML</a>
+      <a class="btn" href="/api/export/json">Export JSON</a>
+    </div>
+  </header>
+
+  <div id="adminBanner" class="admin-banner hidden" role="note">
+    <div><strong>🛡 Run NetVigil as Administrator for full protection.</strong>
+      <span class="muted">Inspecting protected OS binaries, blocking ports via the firewall, killing system processes and closing system vulnerabilities need Administrator rights. Copy this command into any PowerShell window:</span>
+      <code id="adminCmd" class="mono"></code></div>
+    <div class="admin-actions"><button class="btn btn-primary btn-sm" id="btnCopyAdmin">Copy Admin Command</button><button class="btn btn-sm" id="btnDismissAdmin" title="Dismiss">×</button></div>
+  </div>
+  <div id="activityBanner" class="activity-banner hidden" aria-live="polite">
+    <div class="act-row">
+      <span class="spinner act-spin"></span>
+      <strong id="actTitle"></strong>
+      <span id="actStage" class="act-stage"></span>
+      <span class="act-right"><span id="actPct"></span> <span id="actElapsed" class="muted"></span></span>
+    </div>
+    <div class="act-track"><div id="actBar" class="act-bar"></div></div>
+  </div>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="overview">Overview &amp; Findings</button>
+    <button class="tab" data-tab="ports">Ports &amp; Processes</button>
+    <button class="tab" data-tab="lan">LAN Devices</button>
+    <button class="tab" data-tab="watchdog">Watchdog <span class="badge-dot hidden" id="wdBadge">0</span></button>
+    <button class="tab" data-tab="trust">Allowlist &amp; Dev Folders</button>
+  </nav>
+
+  <!-- TAB 1: OVERVIEW & FINDINGS -->
+  <section id="tab-overview" class="panel">
+    <div class="cards" id="summaryCards"></div>
+    <div id="warningsBox" class="warn hidden"></div>
+    <div class="controls">
+      <button class="btn sev-btn active" data-sev="ALL">All</button>
+      <button class="btn sev-btn" data-sev="CRITICAL">Critical</button>
+      <button class="btn sev-btn" data-sev="HIGH">High</button>
+      <button class="btn sev-btn" data-sev="MEDIUM">Medium</button>
+      <button class="btn sev-btn" data-sev="LOW">Low</button>
+      <button class="btn sev-btn" data-sev="INFO">Info</button>
+      <input type="search" id="findingSearch" placeholder="Search title, user, path, MOTW URL, IP, MAC, vendor...">
+      <label class="toggle"><input type="checkbox" id="showAllowCb"> Show allowlisted</label>
+    </div>
+    <div id="findingsContainer"></div>
+  </section>
+
+  <!-- TAB 2: PORTS & PROCESSES -->
+  <section id="tab-ports" class="panel hidden">
+    <div class="controls">
+      <input type="search" id="portSearch" placeholder="Filter sockets by port, IP, process, user, scope...">
+      <label class="toggle"><input type="checkbox" id="onlyListenCb" checked> Listeners only</label>
+      <label class="toggle"><input type="checkbox" id="onlyLanCb"> LAN-exposed only</label>
+    </div>
+    <div class="table-wrap">
+      <table id="socketsTable">
+        <thead>
+          <tr><th>Scope</th><th>Proto</th><th>Local</th><th>Remote</th><th>State</th><th>PID</th><th>Process</th><th>User</th><th>Action</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 3: LAN DEVICES -->
+  <section id="tab-lan" class="panel hidden">
+    <div class="controls">
+      <input type="text" id="netCidrInput" placeholder="CIDR (auto-detect if blank, e.g. 192.168.1.0/24)">
+      <select id="netPortsSelect">
+        <option value="top">Top Ports (32)</option>
+        <option value="common">Common Ports (21)</option>
+      </select>
+      <button class="btn btn-primary" id="btnScanNetCustom">Run LAN Scan</button>
+    </div>
+    <div class="table-wrap">
+      <table id="lanTable">
+        <thead>
+          <tr><th>IP</th><th>Reverse DNS</th><th>MAC</th><th>OUI Vendor</th><th>Open Ports &amp; Banners</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 4: WATCHDOG -->
+  <section id="tab-watchdog" class="panel hidden">
+    <div class="wd-bar">
+      <div class="wd-controls">
+        <label>Mode:
+          <select id="wdMode">
+            <option value="local">Local only</option>
+            <option value="net">LAN only</option>
+            <option value="both">Local + LAN</option>
+          </select>
+        </label>
+        <label>Interval:
+          <select id="wdInterval">
+            <option value="5">5 min</option>
+            <option value="15" selected>15 min</option>
+            <option value="30">30 min</option>
+            <option value="60">60 min</option>
+          </select>
+        </label>
+        <label class="toggle"><input type="checkbox" id="wdNotify"> Desktop notify</label>
+        <button class="btn btn-primary" id="btnWdStart">Start Watchdog</button>
+        <button class="btn btn-danger" id="btnWdStop">Stop</button>
+        <button class="btn" id="btnWdTick" data-long>Check Now</button>
+        <button class="btn" id="btnWdAccept">Accept Current into Baseline</button>
+        <button class="btn" id="btnWdAckAll">Acknowledge All</button>
+      </div>
+      <div class="meta" id="wdStatusText"></div>
+    </div>
+    <div id="alertsContainer"></div>
+  </section>
+
+  <!-- TAB 5: ALLOWLIST & TRUSTED DEV FOLDERS -->
+  <section id="tab-trust" class="panel hidden">
+    <div class="grid2">
+      <div class="box">
+        <h3>Trusted Dev Folders</h3>
+        <p class="muted">Unsigned binaries inside these folders won't trigger unsigned/rebuild noise, but threat-intel hits, persistence, and risky LAN-exposed listeners still alert.</p>
+        <div class="form-row">
+          <input type="text" id="tdPathInput" placeholder="Full folder path (e.g. C:\Users\Morto\source\repos)">
+          <input type="text" id="tdReasonInput" placeholder="Reason (optional)">
+          <button class="btn btn-primary" id="btnAddTrustedDir">Add Folder</button>
+        </div>
+        <div id="trustedDirsList"></div>
+      </div>
+
+      <div class="box">
+        <h3>Pinned Allowlist (SHA-256 + Full Path)</h3>
+        <p class="muted">Exact binary pins. Filename-only allowlisting is strictly prohibited.</p>
+        <div id="allowlistList"></div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<!-- Confirmation Modal for Destructive Actions -->
+<div id="confirmModal" class="modal hidden">
+  <div class="modal-card">
+    <h3 id="modalTitle">Confirm Action</h3>
+    <p id="modalMsg"></p>
+    <pre id="modalCmd" class="cmd-pre"></pre>
+    <div class="modal-actions">
+      <button class="btn" id="modalCancel">Cancel</button>
+      <button class="btn btn-danger" id="modalConfirm">Execute</button>
+    </div>
+  </div>
+</div>
+
+<div id="toastStack" class="toast-stack" aria-live="assertive"></div>
+<footer id="recentPanel" class="recent-panel">
+  <button id="recentToggle" class="recent-toggle" type="button">Recent activity ▾</button>
+  <span id="recentLast" class="muted">No actions yet</span>
+  <ul id="recentList" class="recent-list"></ul>
+</footer>
+<script src="/static/app.js"></script>
+</body>
+</html>

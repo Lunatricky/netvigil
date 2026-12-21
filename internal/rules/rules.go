@@ -18,26 +18,27 @@ import (
 
 // Process represents a running process evaluated by detection rules, with provenance metadata.
 type Process struct {
-	PID            int             `json:"pid"`
-	PPID           int             `json:"ppid"`
-	Name           string          `json:"name"`
-	ExePath        string          `json:"exe_path"`
-	CmdLine        string          `json:"cmdline"`
-	User           string          `json:"user,omitempty"`
-	ServiceName    string          `json:"service_name,omitempty"`
-	StartTime      string          `json:"start_time,omitempty"`
-	Uptime         string          `json:"uptime,omitempty"`
-	FileMTime      string          `json:"file_mtime,omitempty"`
-	FileCTime      string          `json:"file_ctime,omitempty"`
-	FileSize       int64           `json:"file_size,omitempty"`
-	CWD            string          `json:"cwd,omitempty"`
-	SHA256         string          `json:"sha256,omitempty"`
-	Signed         bool            `json:"signed"`
-	Signer         string          `json:"signer,omitempty"`
-	Issuer         string          `json:"issuer,omitempty"`
-	PackageOwner   string          `json:"package_owner,omitempty"`
-	InStandardPath bool            `json:"in_standard_path"`
-	MOTW           *score.MOTWInfo `json:"motw,omitempty"`
+	PID            int              `json:"pid"`
+	PPID           int              `json:"ppid"`
+	Name           string           `json:"name"`
+	ExePath        string           `json:"exe_path"`
+	CmdLine        string           `json:"cmdline"`
+	User           string           `json:"user,omitempty"`
+	ServiceName    string           `json:"service_name,omitempty"`
+	StartTime      string           `json:"start_time,omitempty"`
+	Uptime         string           `json:"uptime,omitempty"`
+	FileMTime      string           `json:"file_mtime,omitempty"`
+	FileCTime      string           `json:"file_ctime,omitempty"`
+	FileSize       int64            `json:"file_size,omitempty"`
+	CWD            string           `json:"cwd,omitempty"`
+	SHA256         string           `json:"sha256,omitempty"`
+	Signed         bool             `json:"signed"`
+	Signer         string           `json:"signer,omitempty"`
+	Issuer         string           `json:"issuer,omitempty"`
+	PackageOwner   string           `json:"package_owner,omitempty"`
+	InStandardPath bool             `json:"in_standard_path"`
+	MOTW           *score.MOTWInfo  `json:"motw,omitempty"`
+	Meta           score.BinaryMeta `json:"meta"`
 }
 
 // Socket represents a local TCP or UDP socket mapped to a PID.
@@ -402,6 +403,7 @@ func EvaluateLocalWithOptions(procs []Process, sockets []Socket, persistence []P
 		}
 
 		return &score.Provenance{
+			BinaryMeta:          p.Meta,
 			User:                p.User,
 			Service:             p.ServiceName,
 			StartTime:           p.StartTime,
@@ -664,6 +666,9 @@ func EvaluateLocalWithOptions(procs []Process, sockets []Socket, persistence []P
 		triggers := linkPersistence(proc)
 		prov := buildProcProvenance(proc, triggers, "", "", trustedDir)
 		prov.BindScope = score.ClassifyBindScope(s.LocalIP)
+		if _, ok := procByPID[s.PID]; !ok {
+			prov.BinaryMeta = orphanMeta(s.PID, s.ProcessName)
+		}
 		if prov.User == "" {
 			prov.User = s.User
 		}
@@ -742,6 +747,7 @@ func EvaluateLocalWithOptions(procs []Process, sockets []Socket, persistence []P
 				Reasons:  reasons,
 				Signals:  sigs,
 				Provenance: &score.Provenance{
+					BinaryMeta:      orphanMeta(s.PID, s.ProcessName),
 					User:            s.User,
 					IntelFeed:       feed,
 					IntelIndicator:  indicator,
@@ -960,4 +966,15 @@ func truncate(s string, max int) string {
 		return s
 	}
 	return s[:max] + "..."
+}
+
+// orphanMeta gives sockets whose process could not be enumerated a known-OS description / note.
+func orphanMeta(pid int, name string) score.BinaryMeta {
+	var m score.BinaryMeta
+	if pid <= 0 && name == "" {
+		m.OriginNote = "Owning process not visible to this account — run NetVigil as Administrator (Windows) or root (Linux) to see which program opened this port."
+		return m
+	}
+	score.ApplyKnownOSFallback(pid, name, "", &m)
+	return m
 }

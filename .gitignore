@@ -3,3 +3,4 @@ bin/
 *.html
 *-report.json
 *-base.json
+!internal/ui/static/index.html

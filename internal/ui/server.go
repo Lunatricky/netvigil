@@ -89,7 +89,7 @@ func NewServer(ctx context.Context, opts Options) (*Server, error) {
 		return nil, fmt.Errorf("generate session token: %w", err)
 	}
 	if opts.Version == "" {
-		opts.Version = "1.1.2"
+		opts.Version = "1.2.0"
 	}
 	wd := watchdog.NewEngine(watchdog.Config{
 		DataDir:  opts.DataDir,
@@ -134,6 +134,8 @@ func (s *Server) registerRoutes() {
 
 	// Read-only GET endpoints
 	s.mux.HandleFunc("/api/status", s.handleStatus)
+	s.mux.HandleFunc("/api/info", s.handleInfo)
+	s.mux.HandleFunc("/api/state", s.handleInfo)
 	s.mux.HandleFunc("/api/activity", s.handleActivity)
 	s.mux.HandleFunc("/api/export/html", s.handleExportHTML)
 	s.mux.HandleFunc("/api/export/json", s.handleExportJSON)
@@ -319,6 +321,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 	rpt := s.combinedReport()
 	at, recent := s.act.snapshot()
+	sys := systemInfo()
 	hostname, _ := os.Hostname()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":         s.opts.Version,
@@ -334,6 +337,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"alerts":          revAlerts,
 		"active_task":     at,
 		"recent_activity": recent,
+		"is_admin":        sys["is_admin"],
+		"exe_path":        sys["exe_path"],
+		"os":              sys["os"],
+		"admin_command":   sys["admin_command"],
 	})
 }
 

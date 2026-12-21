@@ -60,6 +60,7 @@ type MOTWInfo struct {
 
 // Provenance holds deep attribution ("who opened it" and "where it came from").
 type Provenance struct {
+	BinaryMeta
 	User                string     `json:"user,omitempty"`
 	Service             string     `json:"service,omitempty"`
 	StartTime           string     `json:"start_time,omitempty"`
