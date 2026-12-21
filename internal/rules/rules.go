@@ -40,20 +40,27 @@ type Process struct {
 	InStandardPath bool             `json:"in_standard_path"`
 	MOTW           *score.MOTWInfo  `json:"motw,omitempty"`
 	Meta           score.BinaryMeta `json:"meta"`
+	IsVerifiedOS   bool             `json:"is_verified_os"`
+	Category       string           `json:"category,omitempty"`
 }
 
 // Socket represents a local TCP or UDP socket mapped to a PID.
 type Socket struct {
-	Protocol    string `json:"protocol"`
-	LocalIP     string `json:"local_ip"`
-	LocalPort   int    `json:"local_port"`
-	RemoteIP    string `json:"remote_ip,omitempty"`
-	RemotePort  int    `json:"remote_port,omitempty"`
-	State       string `json:"state"`
-	BindScope   string `json:"bind_scope,omitempty"`
-	PID         int    `json:"pid"`
-	ProcessName string `json:"process_name,omitempty"`
-	User        string `json:"user,omitempty"`
+	Protocol        string `json:"protocol"`
+	LocalIP         string `json:"local_ip"`
+	LocalPort       int    `json:"local_port"`
+	RemoteIP        string `json:"remote_ip,omitempty"`
+	RemotePort      int    `json:"remote_port,omitempty"`
+	State           string `json:"state"`
+	BindScope       string `json:"bind_scope,omitempty"`
+	PID             int    `json:"pid"`
+	ProcessName     string `json:"process_name,omitempty"`
+	User            string `json:"user,omitempty"`
+	IsVerifiedOS    bool   `json:"is_verified_os"`
+	Category        string `json:"category,omitempty"`
+	SignatureStatus string `json:"signature_status,omitempty"`
+	Publisher       string `json:"publisher,omitempty"`
+	Vendor          string `json:"vendor,omitempty"`
 }
 
 // Persistence represents a startup/autostart/scheduled persistence entry.
@@ -403,7 +410,7 @@ func EvaluateLocalWithOptions(procs []Process, sockets []Socket, persistence []P
 			originLoc = "Trusted Dev Folder"
 		}
 
-		return &score.Provenance{
+		return withCategory(p, &score.Provenance{
 			BinaryMeta:          p.Meta,
 			User:                p.User,
 			Service:             p.ServiceName,
@@ -417,6 +424,7 @@ func EvaluateLocalWithOptions(procs []Process, sockets []Socket, persistence []P
 			RemotePeers:         peers,
 			Ancestry:            anc,
 			LaunchContext:       launchCtx,
+			IsVerifiedOS:        score.IsVerifiedOS(score.VerifiedInput{GOOS: runtime.GOOS, PID: p.PID, Name: p.Name, ExePath: p.ExePath, SignatureStatus: p.Meta.SignatureStatus, Publisher: p.Meta.Publisher, Vendor: p.Meta.Vendor, Service: p.ServiceName, LaunchContext: launchCtx}),
 			MOTW:                p.MOTW,
 			PersistenceTriggers: triggers,
 			OriginLocation:      originLoc,
@@ -428,7 +436,7 @@ func EvaluateLocalWithOptions(procs []Process, sockets []Socket, persistence []P
 			InTrustedDevDir:     trustedDir != "",
 			TrustedDevDir:       trustedDir,
 			RemediationCmds:     buildProcessRemediationCmds(p, outboundByPID[p.PID]),
-		}
+		})
 	}
 
 	findingSeq := 0
@@ -981,4 +989,10 @@ func orphanMeta(pid int, name string) score.BinaryMeta {
 	}
 	score.ApplyKnownOSFallback(pid, name, "", &m)
 	return m
+}
+
+// withCategory sets the UI filter bucket on a process provenance.
+func withCategory(p Process, prov *score.Provenance) *score.Provenance {
+	prov.Category = score.Category(prov.IsVerifiedOS, p.Meta.SignatureStatus, p.PackageOwner, p.Meta.Publisher)
+	return prov
 }

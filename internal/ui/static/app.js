@@ -149,9 +149,11 @@ function renderFindings() {
   const list = (STATE.report && STATE.report.findings) || [];
   const q = (document.getElementById('findingSearch').value || '').toLowerCase().trim();
   const incAllow = document.getElementById('showAllowCb').checked;
+  renderFindingChips(list);
   const filtered = list.filter(f => {
     if (f.allowlisted && !incAllow) return false;
     if (ACTIVE_SEV !== 'ALL' && f.severity !== ACTIVE_SEV) return false;
+    if (!findingChipFilter(f)) return false;
     if (q && !JSON.stringify(f).toLowerCase().includes(q)) return false;
     return true;
   });
@@ -240,37 +242,6 @@ function renderFindings() {
   decorateAdmin();
 }
 
-function renderSockets() {
-  const tbody = document.querySelector('#socketsTable tbody');
-  const socks = (STATE.local && STATE.local.sockets) || [];
-  const q = (document.getElementById('portSearch').value || '').toLowerCase().trim();
-  const onlyListen = document.getElementById('onlyListenCb').checked;
-  const onlyLan = document.getElementById('onlyLanCb').checked;
-  const rows = socks.filter(s => {
-    if (onlyListen && (s.state || '').toUpperCase() !== 'LISTEN') return false;
-    if (onlyLan && s.bind_scope !== 'lan-exposed') return false;
-    if (q && !JSON.stringify(s).toLowerCase().includes(q)) return false;
-    return true;
-  });
-  if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="9" class="muted">No sockets to display (run Scan Local first).</td></tr>';
-    return;
-  }
-  tbody.innerHTML = rows.map(s => {
-    const isLan = s.bind_scope === 'lan-exposed';
-    return '<tr class="' + (isLan ? 'lan-row' : '') + '">' +
-      '<td>' + (isLan ? '<span class="badge b-lan">LAN</span>' : '<span class="badge b-loop">' + esc(s.bind_scope || '-') + '</span>') + '</td>' +
-      '<td class="mono">' + esc(s.protocol) + '</td>' +
-      '<td class="mono">' + esc(s.local_ip + ':' + s.local_port) + '</td>' +
-      '<td class="mono">' + esc(s.remote_ip ? (s.remote_ip + ':' + s.remote_port) : '-') + '</td>' +
-      '<td>' + esc(s.state) + '</td>' +
-      '<td class="mono">' + (s.pid || '-') + '</td>' +
-      '<td>' + esc(s.process_name || '-') + '</td>' +
-      '<td>' + esc(s.user || '-') + '</td>' +
-      '<td>' + (s.local_port ? '<button class="btn btn-sm btn-danger" onclick="promptBlockPort(' + s.local_port + ',\'' + esc(s.protocol) + '\', this)">Block Port</button>' : '') + '</td>' +
-    '</tr>';
-  }).join('');
-}
 
 function renderLAN() {
   const tbody = document.querySelector('#lanTable tbody');
@@ -805,6 +776,144 @@ on('btnRefreshOSControls', btn => runAction(btn, 'Refreshing…', async () => {
 document.querySelectorAll('.tab[data-tab="oscontrols"]').forEach(b => b.addEventListener('click', () => {
   loadOSControls().catch(e => showToast(e.message, 'error'));
 }));
+
+
+// ---------- v1.4.0 filter chips + auto-refresh ----------
+const FILTER_KEY = 'netvigil.filters.v1';
+const FILTER_DEFAULTS = { pApps: true, pUnknown: true, pOS: false, pLan: true, pLoop: true, pListen: true, fApps: true, fUnknown: true, fOS: true };
+let FILTERS = Object.assign({}, FILTER_DEFAULTS);
+try { Object.assign(FILTERS, JSON.parse(localStorage.getItem(FILTER_KEY) || '{}')); } catch (e) {}
+function saveFilters() { try { localStorage.setItem(FILTER_KEY, JSON.stringify(FILTERS)); } catch (e) {} }
+
+function sockBucket(s) { return s.is_verified_os ? 'os' : (s.category === 'unknown' ? 'unknown' : 'app'); }
+function findingBucket(f) {
+  const p = f.provenance || {};
+  if (p.is_verified_os) return 'os';
+  return p.category === 'unknown' ? 'unknown' : 'app';
+}
+function chipHtml(key, label, count) {
+  return '<button type="button" class="chip' + (FILTERS[key] ? ' on' : '') + '" data-chip="' + key + '" aria-pressed="' + !!FILTERS[key] + '">' +
+    (FILTERS[key] ? '✓ ' : '') + esc(label) + (count != null ? ' <span class="chip-n">' + count + '</span>' : '') + '</button>';
+}
+function wireChips(container, rerender) {
+  container.querySelectorAll('.chip').forEach(c => c.addEventListener('click', () => {
+    FILTERS[c.dataset.chip] = !FILTERS[c.dataset.chip];
+    saveFilters(); rerender();
+  }));
+  container.querySelectorAll('[data-reset-filters]').forEach(a => a.addEventListener('click', ev => {
+    ev.preventDefault(); FILTERS = Object.assign({}, FILTER_DEFAULTS); saveFilters(); rerender(); showToast('Filters reset', 'info');
+  }));
+  container.querySelectorAll('[data-goto-os]').forEach(a => a.addEventListener('click', ev => {
+    ev.preventDefault(); const t = document.querySelector('.tab[data-tab="oscontrols"]'); if (t) t.click();
+  }));
+}
+
+function renderSockets() {
+  const tbody = document.querySelector('#socketsTable tbody');
+  const bar = document.getElementById('portChips');
+  const socks = (STATE.local && STATE.local.sockets) || [];
+  const q = (document.getElementById('portSearch').value || '').toLowerCase().trim();
+  const base = socks.filter(s => {
+    if (FILTERS.pListen && (s.state || '').toUpperCase() !== 'LISTEN') return false;
+    const lan = s.bind_scope === 'lan-exposed';
+    if (lan && !FILTERS.pLan) return false;
+    if (!lan && !FILTERS.pLoop) return false;
+    if (q && !JSON.stringify(s).toLowerCase().includes(q)) return false;
+    return true;
+  });
+  const cnt = { app: 0, unknown: 0, os: 0 };
+  base.forEach(s => cnt[sockBucket(s)]++);
+  const scopeBase = socks.filter(s => !FILTERS.pListen || (s.state || '').toUpperCase() === 'LISTEN');
+  const nLan = scopeBase.filter(s => s.bind_scope === 'lan-exposed').length;
+  const show = { app: FILTERS.pApps, unknown: FILTERS.pUnknown, os: FILTERS.pOS };
+  const rows = base.filter(s => show[sockBucket(s)]);
+  let note = '';
+  if (!FILTERS.pOS && cnt.os) note = cnt.os + ' verified OS port' + (cnt.os === 1 ? '' : 's') + ' hidden — click <b>Verified OS</b> to show, or <a href="#" data-goto-os>manage them in OS Controls</a>.';
+  if (bar) {
+    bar.innerHTML = chipHtml('pApps', 'Apps', cnt.app) + chipHtml('pUnknown', 'Unknown / Unsigned', cnt.unknown) + chipHtml('pOS', 'Verified OS', cnt.os) +
+      '<span class="chip-sep"></span>' + chipHtml('pLan', 'LAN-Exposed', nLan) + chipHtml('pLoop', 'Loopback', scopeBase.length - nLan) + chipHtml('pListen', 'Listening only', null) +
+      (note ? '<div class="chip-note">' + note + '</div>' : '');
+    wireChips(bar, renderSockets);
+  }
+  if (!rows.length) {
+    tbody.innerHTML = '<tr><td colspan="9" class="muted">' + (socks.length ? 'Everything is filtered out. <a href="#" data-reset-filters>Reset filters</a>' : 'No sockets to display (run Scan Local first).') + '</td></tr>';
+    wireChips(tbody, renderSockets);
+    return;
+  }
+  tbody.innerHTML = rows.map(s => {
+    const isLan = s.bind_scope === 'lan-exposed';
+    const b = sockBucket(s);
+    const tag = b === 'os' ? ' <span class="badge os-pill" title="Verified built-in OS component">OS</span>' : (b === 'unknown' ? ' <span class="badge unk-pill" title="Unsigned or unidentified binary">?</span>' : '');
+    return '<tr class="' + (isLan ? 'lan-row' : '') + (b === 'os' ? ' os-row' : '') + '">' +
+      '<td>' + (isLan ? '<span class="badge b-lan">LAN</span>' : '<span class="badge b-loop">' + esc(s.bind_scope || '-') + '</span>') + '</td>' +
+      '<td class="mono">' + esc(s.protocol) + '</td>' +
+      '<td class="mono">' + esc(s.local_ip + ':' + s.local_port) + '</td>' +
+      '<td class="mono">' + esc(s.remote_ip ? (s.remote_ip + ':' + s.remote_port) : '-') + '</td>' +
+      '<td>' + esc(s.state) + '</td>' +
+      '<td class="mono">' + (s.pid || '-') + '</td>' +
+      '<td>' + esc(s.process_name || '-') + tag + (s.publisher ? '<div class="muted small2">' + esc(s.publisher) + '</div>' : '') + '</td>' +
+      '<td>' + esc(s.user || '-') + '</td>' +
+      '<td>' + (s.local_port ? '<button class="btn btn-sm btn-danger" onclick="promptBlockPort(' + s.local_port + ',\'' + esc(s.protocol) + '\', this)">Block Port</button>' : '') + '</td>' +
+    '</tr>';
+  }).join('');
+  decorateAdmin();
+}
+
+function findingChipFilter(f) {
+  const b = findingBucket(f);
+  return (b === 'os' && FILTERS.fOS) || (b === 'unknown' && FILTERS.fUnknown) || (b === 'app' && FILTERS.fApps);
+}
+function renderFindingChips(list) {
+  const bar = document.getElementById('findingChips');
+  if (!bar) return;
+  const cnt = { app: 0, unknown: 0, os: 0 };
+  list.forEach(f => cnt[findingBucket(f)]++);
+  let note = '';
+  if (!FILTERS.fOS && cnt.os) note = cnt.os + ' OS-managed finding' + (cnt.os === 1 ? '' : 's') + ' hidden — <a href="#" data-goto-os>manage in OS Controls</a>.';
+  const hiddenAll = list.length && !list.some(findingChipFilter);
+  if (hiddenAll) note += ' Everything is filtered out. <a href="#" data-reset-filters>Reset filters</a>';
+  bar.innerHTML = chipHtml('fApps', 'Apps & Services', cnt.app) + chipHtml('fUnknown', 'Unknown / Unsigned', cnt.unknown) + chipHtml('fOS', 'OS-Managed', cnt.os) +
+    (note ? '<div class="chip-note">' + note + '</div>' : '');
+  wireChips(bar, renderFindings);
+}
+
+// Auto-refresh (local scan only — never LAN, so it can't flood the network)
+const AR_KEY = 'netvigil.autorefresh.v1';
+let AR_SECS = parseInt(localStorage.getItem(AR_KEY) || '0', 10) || 0;
+let AR_LEFT = AR_SECS;
+function arLabel(s) { return s >= 60 ? (s / 60) + 'm' : s + 's'; }
+function arReset() { AR_LEFT = AR_SECS; arPaint(); }
+function arPaint() {
+  const b = document.getElementById('arBadge');
+  if (!b) return;
+  if (!AR_SECS) { b.classList.add('hidden'); return; }
+  b.classList.remove('hidden');
+  b.textContent = BUSY_TASK ? 'Paused' : 'Next: ' + AR_LEFT + 's';
+}
+setInterval(() => {
+  if (!AR_SECS) return;
+  if (BUSY_TASK || document.querySelector('.btn.busy')) { arPaint(); return; }
+  AR_LEFT--;
+  if (AR_LEFT <= 0) {
+    AR_LEFT = AR_SECS;
+    const btn = document.getElementById('btnScanLocal');
+    if (btn && !btn.disabled) btn.click();
+  }
+  arPaint();
+}, 1000);
+(function initAR() {
+  const sel = document.getElementById('arSelect');
+  if (!sel) return;
+  sel.value = String(AR_SECS);
+  sel.addEventListener('change', () => {
+    AR_SECS = parseInt(sel.value, 10) || 0;
+    localStorage.setItem(AR_KEY, String(AR_SECS));
+    arReset();
+    showToast(AR_SECS ? 'Auto-refresh set to every ' + arLabel(AR_SECS) + ' (local scan only)' : 'Auto-refresh off', 'info');
+  });
+  document.getElementById('btnScanLocal').addEventListener('click', () => setTimeout(arReset, 0));
+  arPaint();
+})();
 
 refresh().then(() => {
   loadOSControls().catch(() => {});

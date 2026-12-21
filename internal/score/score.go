@@ -87,6 +87,8 @@ type Provenance struct {
 	InTrustedDevDir     bool       `json:"in_trusted_dev_dir,omitempty"`
 	TrustedDevDir       string     `json:"trusted_dev_dir,omitempty"`
 	OSControlID         string     `json:"os_control_id,omitempty"`
+	IsVerifiedOS        bool       `json:"is_verified_os"`
+	Category            string     `json:"category,omitempty"`
 	RemediationCmds     []string   `json:"remediation_cmds,omitempty"`
 }
 

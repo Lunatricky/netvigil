@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
@@ -66,6 +67,12 @@ func Run(ctx context.Context, opts Options, db *intel.Database) (*Result, error)
 			}
 		}
 		score.ApplyKnownOSFallback(p.PID, p.Name, p.ExePath, &p.Meta)
+		lc := ""
+		if p.ServiceName != "" {
+			lc = "service"
+		}
+		p.IsVerifiedOS = score.IsVerifiedOS(score.VerifiedInput{GOOS: runtime.GOOS, PID: p.PID, Name: p.Name, ExePath: p.ExePath, SignatureStatus: p.Meta.SignatureStatus, Publisher: p.Meta.Publisher, Vendor: p.Meta.Vendor, Service: p.ServiceName, LaunchContext: lc})
+		p.Category = score.Category(p.IsVerifiedOS, p.Meta.SignatureStatus, p.PackageOwner, p.Meta.Publisher)
 	}
 
 	// Populate bind scope and user on sockets.
@@ -77,10 +84,19 @@ func Run(ctx context.Context, opts Options, db *intel.Database) (*Result, error)
 		if sockets[i].BindScope == "" && strings.ToUpper(sockets[i].State) == "LISTEN" {
 			sockets[i].BindScope = score.ClassifyBindScope(sockets[i].LocalIP)
 		}
-		if sockets[i].User == "" {
-			if p, ok := procByPID[sockets[i].PID]; ok {
+		if p, ok := procByPID[sockets[i].PID]; ok {
+			if sockets[i].User == "" {
 				sockets[i].User = p.User
 			}
+			sockets[i].IsVerifiedOS = p.IsVerifiedOS
+			sockets[i].Category = p.Category
+			sockets[i].SignatureStatus = p.Meta.SignatureStatus
+			sockets[i].Publisher = p.Meta.Publisher
+			sockets[i].Vendor = p.Meta.Vendor
+		} else {
+			v := score.IsVerifiedOS(score.VerifiedInput{GOOS: runtime.GOOS, PID: sockets[i].PID, Name: sockets[i].ProcessName})
+			sockets[i].IsVerifiedOS = v
+			sockets[i].Category = score.Category(v, "", "", "")
 		}
 	}
 
