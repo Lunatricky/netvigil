@@ -44,6 +44,7 @@ type Options struct {
 type Server struct {
 	opts      Options
 	token     string
+	act       activityTracker
 	mu        sync.RWMutex
 	lastLocal *local.Result
 	lastNet   *network.Result
@@ -88,7 +89,7 @@ func NewServer(ctx context.Context, opts Options) (*Server, error) {
 		return nil, fmt.Errorf("generate session token: %w", err)
 	}
 	if opts.Version == "" {
-		opts.Version = "1.1.0"
+		opts.Version = "1.1.1"
 	}
 	wd := watchdog.NewEngine(watchdog.Config{
 		DataDir:  opts.DataDir,
@@ -123,6 +124,7 @@ func (s *Server) registerRoutes() {
 
 	// Read-only GET endpoints
 	s.mux.HandleFunc("/api/status", s.handleStatus)
+	s.mux.HandleFunc("/api/activity", s.handleActivity)
 	s.mux.HandleFunc("/api/export/html", s.handleExportHTML)
 	s.mux.HandleFunc("/api/export/json", s.handleExportJSON)
 
@@ -148,37 +150,82 @@ func (s *Server) registerRoutes() {
 
 func (s *Server) requirePOSTCSRF(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		label := actionLabels[r.URL.Path]
+		if label == "" {
+			label = r.URL.Path
+		}
+		reject := func(code int, msg string) {
+			s.act.record(label, false, "Rejected: "+msg, 0)
+			writeJSONError(w, code, msg)
+		}
 		if r.Method != http.MethodPost {
-			writeJSONError(w, http.StatusMethodNotAllowed, "POST required")
+			reject(http.StatusMethodNotAllowed, "POST required")
 			return
 		}
 		got := r.Header.Get("X-Netvigil-Token")
 		if len(got) != len(s.token) || subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) != 1 {
-			writeJSONError(w, http.StatusForbidden, "invalid or missing X-Netvigil-Token")
+			reject(http.StatusForbidden, "invalid or missing X-Netvigil-Token (reload the page: the token changes every time netvigil ui starts)")
 			return
 		}
-		if origin := r.Header.Get("Origin"); origin != "" {
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "null" {
 			if !isSameOrigin(origin, r.Host) {
-				writeJSONError(w, http.StatusForbidden, "cross-origin request blocked")
+				reject(http.StatusForbidden, "cross-origin request blocked (origin "+origin+")")
 				return
 			}
 		}
 		if ref := r.Header.Get("Referer"); ref != "" {
 			if !isSameOrigin(ref, r.Host) {
-				writeJSONError(w, http.StatusForbidden, "cross-origin referer blocked")
+				reject(http.StatusForbidden, "cross-origin referer blocked")
 				return
 			}
 		}
-		next(w, r)
+		if longTaskPaths[r.URL.Path] {
+			next(w, r)
+			return
+		}
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
+		next(rec, r)
+		ok := rec.code < 400
+		detail := "done"
+		if !ok {
+			detail = fmt.Sprintf("failed (HTTP %d)", rec.code)
+		}
+		s.act.record(label, ok, detail, time.Since(start))
 	}
 }
 
+// isSameOrigin accepts exact host:port matches, and treats the loopback
+// names localhost / 127.0.0.1 / [::1] as equivalent when the port matches,
+// so the dashboard works however the user typed the address.
 func isSameOrigin(rawURL, reqHost string) bool {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" {
 		return false
 	}
-	return strings.EqualFold(u.Host, reqHost)
+	if strings.EqualFold(u.Host, reqHost) {
+		return true
+	}
+	h1, p1 := splitHostPortLoose(u.Host)
+	h2, p2 := splitHostPortLoose(reqHost)
+	return p1 != "" && p1 == p2 && isLoopbackName(h1) && isLoopbackName(h2)
+}
+
+func splitHostPortLoose(hp string) (string, string) {
+	h, p, err := net.SplitHostPort(hp)
+	if err != nil {
+		return strings.Trim(hp, "[]"), ""
+	}
+	return h, p
+}
+
+func isLoopbackName(h string) bool {
+	h = strings.ToLower(strings.Trim(h, "[]"))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -261,33 +308,52 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	s.mu.RUnlock()
 
 	rpt := s.combinedReport()
+	at, recent := s.act.snapshot()
 	hostname, _ := os.Hostname()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":    s.opts.Version,
-		"hostname":   hostname,
-		"data_dir":   s.opts.DataDir,
-		"cidr":       s.opts.CIDR,
-		"report":     rpt,
-		"local":      lr,
-		"network":    nr,
-		"allowlist":  al,
-		"intel_meta": meta,
-		"watchdog":   s.wd.Status(),
-		"alerts":     revAlerts,
+		"version":         s.opts.Version,
+		"hostname":        hostname,
+		"data_dir":        s.opts.DataDir,
+		"cidr":            s.opts.CIDR,
+		"report":          rpt,
+		"local":           lr,
+		"network":         nr,
+		"allowlist":       al,
+		"intel_meta":      meta,
+		"watchdog":        s.wd.Status(),
+		"alerts":          revAlerts,
+		"active_task":     at,
+		"recent_activity": recent,
 	})
 }
 
+// beginTask starts tracked progress or answers 409 so the UI can show who is busy.
+func (s *Server) beginTask(w http.ResponseWriter, name, stage string) (int64, func(int, string), bool) {
+	id, err := s.act.begin(name, stage)
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, err.Error())
+		return 0, nil, false
+	}
+	return id, func(p int, st string) { s.act.progress(id, p, st) }, true
+}
+
 func (s *Server) handleScanLocal(w http.ResponseWriter, r *http.Request) {
+	id, prog, ok := s.beginTask(w, "Local scan", "Loading threat intel & allowlist")
+	if !ok {
+		return
+	}
 	db, _ := intel.Load(s.opts.DataDir)
 	al, _ := allowlist.Load(s.opts.DataDir)
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
 	defer cancel()
 
 	res, err := local.Run(ctx, local.Options{
 		TrustedDirs: al.TrustedDirPaths(),
 		ResolveDNS:  true,
+		Progress:    prog,
 	}, db)
 	if err != nil {
+		s.act.finish(id, false, err.Error())
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -295,6 +361,7 @@ func (s *Server) handleScanLocal(w http.ResponseWriter, r *http.Request) {
 	s.lastLocal = res
 	s.diffLocal = nil
 	s.mu.Unlock()
+	s.act.finish(id, true, fmt.Sprintf("%d findings, %d processes, %d sockets", len(res.Findings), len(res.Processes), len(res.Sockets)))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "report": s.combinedReport()})
 }
 
@@ -312,14 +379,20 @@ func (s *Server) handleScanNet(w http.ResponseWriter, r *http.Request) {
 	if ports == "" {
 		ports = "top"
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+	id, prog, ok := s.beginTask(w, "Network scan", "Preparing LAN scan")
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Minute)
 	defer cancel()
 
 	res, err := network.Run(ctx, network.Options{
 		CIDR:      cidr,
 		PortsSpec: ports,
+		Progress:  prog,
 	})
 	if err != nil {
+		s.act.finish(id, false, err.Error())
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -327,17 +400,24 @@ func (s *Server) handleScanNet(w http.ResponseWriter, r *http.Request) {
 	s.lastNet = res
 	s.diffNet = nil
 	s.mu.Unlock()
+	s.act.finish(id, true, fmt.Sprintf("%d devices found, %d findings", len(res.Hosts), len(res.Findings)))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "report": s.combinedReport()})
 }
 
 func (s *Server) handleIntelUpdate(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	id, prog, ok := s.beginTask(w, "Update threat feeds", "Connecting to feed sources")
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	defer cancel()
-	meta, err := intel.Update(ctx, s.opts.DataDir, nil, nil)
+	meta, err := intel.UpdateWithProgress(ctx, s.opts.DataDir, nil, nil, prog)
 	if err != nil {
+		s.act.finish(id, false, err.Error())
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error(), "meta": meta})
 		return
 	}
+	s.act.finish(id, true, fmt.Sprintf("%d feeds updated", len(meta.Feeds)))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "meta": meta})
 }
 
@@ -618,11 +698,18 @@ func (s *Server) handleWatchdogStop(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWatchdogTick(w http.ResponseWriter, r *http.Request) {
+	id, prog, ok := s.beginTask(w, "Watchdog check", "Running local scan & comparing with baseline")
+	if !ok {
+		return
+	}
+	prog(30, "Running local scan & comparing with baseline")
 	res, err := s.wd.RunOnce(r.Context())
 	if err != nil {
+		s.act.finish(id, false, err.Error())
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.act.finish(id, true, "check complete")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tick": res, "watchdog": s.wd.Status()})
 }
 

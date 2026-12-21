@@ -30,6 +30,8 @@ type Options struct {
 	Concurrency int
 	Timeout     time.Duration
 	SkipUPnP    bool
+	// Progress, if set, receives coarse percent/stage updates during the scan.
+	Progress func(percent int, stage string)
 }
 
 // PortResult describes an open TCP port and its optional banner.
@@ -228,6 +230,12 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		return nil, err
 	}
 
+	report := func(p int, st string) {
+		if opts.Progress != nil {
+			opts.Progress(p, st)
+		}
+	}
+	report(15, "Detecting local subnet & ARP table")
 	var pref netip.Prefix
 	if strings.TrimSpace(opts.CIDR) != "" {
 		pref, err = ValidateCIDR(opts.CIDR, opts.Force)
@@ -245,6 +253,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	var warnings []string
 	arpTable := readARPTable(ctx)
 	candidates := ExpandIPv4Hosts(pref)
+	report(45, fmt.Sprintf("Discovering active LAN devices in %s", pref))
 
 	activeSet := make(map[string]string)
 	for ip, mac := range arpTable {
@@ -297,7 +306,8 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	hosts := make([]HostResult, 0, len(activeIPs))
 	var findings []score.Finding
 
-	for _, ip := range activeIPs {
+	for i, ip := range activeIPs {
+		report(75+(i*14)/max(len(activeIPs), 1), fmt.Sprintf("Scanning ports, banners & OUI vendors (%d/%d devices)", i+1, len(activeIPs)))
 		hostname := reverseDNS(ctx, ip, 600*time.Millisecond)
 		mac := activeSet[ip]
 		vendor := LookupOUIVendor(mac)
@@ -318,6 +328,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	var upnpMappings []UPnPMapping
+	report(90, "Checking router UPnP & scoring")
 	if !opts.SkipUPnP {
 		mappings, upnpWarn := DiscoverUPnPMappings(ctx, 2*time.Second)
 		if upnpWarn != "" {

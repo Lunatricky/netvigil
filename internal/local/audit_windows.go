@@ -18,11 +18,12 @@ import (
 	"netvigil/internal/score"
 )
 
-func collectPlatform(ctx context.Context, hasher *HashCache, skipHash bool) ([]rules.Process, []rules.Socket, []rules.Persistence, []string, error) {
+func collectPlatform(ctx context.Context, hasher *HashCache, skipHash bool, report func(int, string)) ([]rules.Process, []rules.Socket, []rules.Persistence, []string, error) {
 	var warnings []string
 	procs, w1 := readWindowsProcesses(ctx, hasher, skipHash)
 	warnings = append(warnings, w1...)
 
+	report(45, "Hashing binaries, checking signatures & Mark-of-the-Web")
 	enrichWindowsSignatures(ctx, procs)
 
 	pidToName := make(map[int]string, len(procs))
@@ -30,9 +31,11 @@ func collectPlatform(ctx context.Context, hasher *HashCache, skipHash bool) ([]r
 		pidToName[p.PID] = p.Name
 	}
 
+	report(60, "Mapping TCP/UDP sockets to processes")
 	sockets, w2 := readWindowsSockets(ctx, pidToName)
 	warnings = append(warnings, w2...)
 
+	report(75, "Checking persistence & threat feeds")
 	persistence, w3 := readWindowsPersistence(ctx, hasher, skipHash)
 	warnings = append(warnings, w3...)
 
@@ -48,18 +51,22 @@ func runPowerShell(ctx context.Context, timeout time.Duration, script string) ([
 
 func readWindowsProcesses(ctx context.Context, hasher *HashCache, skipHash bool) ([]rules.Process, []string) {
 	var warnings []string
-	// Batched PowerShell: processes + owner via GetOwner() + Win32_Service PID map in one invocation.
+	// Batched PowerShell: processes + owner via owner map (Get-Process -IncludeUserName / tasklist /v) + Win32_Service PID map in one invocation.
 	script := `$svcMap = @{}
 Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -gt 0 } | ForEach-Object {
   $pidKey = [int]$_.ProcessId
   if ($svcMap.ContainsKey($pidKey)) { $svcMap[$pidKey] = $svcMap[$pidKey] + ',' + $_.Name } else { $svcMap[$pidKey] = $_.Name }
 }
-@(Get-CimInstance Win32_Process | ForEach-Object {
-  $owner = ''
+$ownMap = @{}
+try {
+  Get-Process -IncludeUserName -ErrorAction Stop | ForEach-Object { if ($_.UserName) { $ownMap[[int]$_.Id] = $_.UserName } }
+} catch {
   try {
-    $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction Stop
-    if ($o.User) { $owner = if ($o.Domain) { "$($o.Domain)\$($o.User)" } else { $o.User } }
+    tasklist /v /fo csv /nh | ConvertFrom-Csv -Header a,b,c,d,e,f,g,h,i | ForEach-Object { if ($_.g -and $_.g -ne 'N/A') { $ownMap[[int]$_.b] = $_.g } }
   } catch {}
+}
+@(Get-CimInstance Win32_Process | ForEach-Object {
+  $owner = if ($ownMap.ContainsKey([int]$_.ProcessId)) { $ownMap[[int]$_.ProcessId] } else { '' }
   $created = if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') } else { '' }
   [PSCustomObject]@{
     ProcessId = $_.ProcessId
@@ -73,7 +80,7 @@ Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $_.
   }
 }) | ConvertTo-Json -Compress`
 
-	out, err := runPowerShell(ctx, 35*time.Second, script)
+	out, err := runPowerShell(ctx, 60*time.Second, script)
 	if err != nil {
 		warnings = append(warnings, "PowerShell process enumeration failed; falling back to tasklist: "+err.Error())
 		return readWindowsProcessesFallback(ctx), warnings

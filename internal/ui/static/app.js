@@ -1,37 +1,71 @@
-const TOKEN = document.querySelector('meta[name="netvigil-token"]').content;
+const TOKEN = (document.querySelector('meta[name="netvigil-token"]') || {}).content || '';
 let STATE = null;
 let ACTIVE_SEV = 'ALL';
 let PENDING_ACTION = null;
+let BUSY_TASK = null;      // client-side label of the tracked long task
+let POLL_TIMER = null;
+let ELAPSED_TIMER = null;
+let LOCAL_START = 0;
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
-function showToast(msg, isErr) {
-  const el = document.getElementById('toast');
-  el.textContent = msg;
-  el.style.borderColor = isErr ? '#ef4444' : '#60a5fa';
-  el.style.background = isErr ? '#450a0a' : '#1e3a8a';
-  el.classList.remove('hidden');
-  clearTimeout(window._toastTimer);
-  window._toastTimer = setTimeout(() => el.classList.add('hidden'), 5500);
+// ---------- Toast stack: every click gets visible feedback ----------
+// kind: 'success' | 'info' | 'warn' | 'error'; legacy callers pass (msg, true) for errors.
+function showToast(msg, kind) {
+  if (kind === true) kind = 'error';
+  if (!kind || kind === false) kind = 'success';
+  const stack = document.getElementById('toastStack');
+  if (!stack) { console.log('[netvigil]', kind, msg); return; }
+  const el = document.createElement('div');
+  el.className = 'toast-item toast-' + kind;
+  el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+  const icon = { success: '✔', info: 'ℹ', warn: '⚠', error: '✖' }[kind] || '';
+  el.innerHTML = '<span class="toast-icon">' + icon + '</span><span class="toast-msg"></span><button class="toast-close" aria-label="Close">×</button>';
+  el.querySelector('.toast-msg').textContent = msg;
+  const close = () => { el.classList.add('toast-out'); setTimeout(() => el.remove(), 250); };
+  el.querySelector('.toast-close').addEventListener('click', close);
+  stack.appendChild(el);
+  while (stack.children.length > 6) stack.firstChild.remove();
+  setTimeout(close, kind === 'error' ? 9000 : 5000);
 }
 
+// Surface every uncaught JS error / rejected promise instead of failing silently.
+window.addEventListener('error', ev => {
+  showToast('UI error: ' + (ev.message || ev.error || 'unknown'), 'error');
+  setBanner('error', 'UI error', String(ev.message || ev.error || 'unknown'));
+});
+window.addEventListener('unhandledrejection', ev => {
+  const m = (ev.reason && ev.reason.message) || String(ev.reason);
+  showToast('Request failed: ' + m, 'error');
+  setBanner('error', 'Request failed', m);
+});
+
 async function apiPost(url, body) {
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Netvigil-Token': TOKEN },
-    body: JSON.stringify(body || {})
-  });
-  const data = await res.json();
+  let res;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Netvigil-Token': TOKEN },
+      body: JSON.stringify(body || {})
+    });
+  } catch (e) {
+    throw new Error('Cannot reach netvigil ui server (' + e.message + '). Is it still running?');
+  }
+  const text = await res.text();
+  let data;
+  try { data = JSON.parse(text); } catch (e) { data = { error: text.slice(0, 200) || ('HTTP ' + res.status) }; }
   if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
   return data;
 }
 
 async function refresh() {
-  const res = await fetch('/api/status');
+  const res = await fetch('/api/status', { cache: 'no-store' });
+  if (!res.ok) throw new Error('GET /api/status failed: HTTP ' + res.status);
   STATE = await res.json();
-  renderAll();
+  try { renderAll(); } catch (e) { showToast('Render error: ' + e.message, 'error'); console.error(e); }
+  renderActivity(STATE.active_task, STATE.recent_activity);
 }
 
 function renderAll() {
@@ -107,22 +141,22 @@ function renderFindings() {
 
     const actions = [];
     if (t.sha256 && t.path && !f.allowlisted) {
-      actions.push('<button class="btn btn-sm" onclick="trustBinary(' + idx + ')">Trust (Pin SHA-256)</button>');
+      actions.push('<button class="btn btn-sm" onclick="trustBinary(' + idx + ', this)">Trust (Pin SHA-256)</button>');
     }
     if (t.path && parentFolder(t.path)) {
-      actions.push('<button class="btn btn-sm" onclick="trustParentDir(' + idx + ')">Trust Parent Dev Folder</button>');
+      actions.push('<button class="btn btn-sm" onclick="trustParentDir(' + idx + ', this)">Trust Parent Dev Folder</button>');
     }
     if (t.pid > 1) {
       actions.push('<button class="btn btn-sm btn-danger" onclick="promptKill(' + idx + ')">Kill Process</button>');
     }
     if (t.ip && t.ip !== '0.0.0.0' && t.ip !== '::' && t.ip !== '127.0.0.1') {
-      actions.push('<button class="btn btn-sm btn-danger" onclick="promptBlockIP(\'' + esc(t.ip) + '\')">Block IP</button>');
+      actions.push('<button class="btn btn-sm btn-danger" onclick="promptBlockIP(\'' + esc(t.ip) + '\', this)">Block IP</button>');
     }
     if (t.port > 0) {
-      actions.push('<button class="btn btn-sm btn-danger" onclick="promptBlockPort(' + t.port + ',\'' + esc(t.protocol || 'tcp') + '\')">Block Port</button>');
+      actions.push('<button class="btn btn-sm btn-danger" onclick="promptBlockPort(' + t.port + ',\'' + esc(t.protocol || 'tcp') + '\', this)">Block Port</button>');
     }
     if (p.remediation_cmds && p.remediation_cmds.length) {
-      actions.push('<button class="btn btn-sm" onclick="copyText(' + JSON.stringify(p.remediation_cmds.join('\n')) + ')">Copy Commands</button>');
+      actions.push('<button class="btn btn-sm" onclick="copyCmds(' + idx + ')">Copy Commands</button>');
     }
     if (t.sha256) {
       actions.push('<a class="ext" target="_blank" rel="noopener" href="https://www.virustotal.com/gui/file/' + esc(t.sha256) + '">VirusTotal Hash ↗</a>');
@@ -202,7 +236,7 @@ function renderSockets() {
       '<td class="mono">' + (s.pid || '-') + '</td>' +
       '<td>' + esc(s.process_name || '-') + '</td>' +
       '<td>' + esc(s.user || '-') + '</td>' +
-      '<td>' + (s.local_port ? '<button class="btn btn-sm btn-danger" onclick="promptBlockPort(' + s.local_port + ',\'' + esc(s.protocol) + '\')">Block Port</button>' : '') + '</td>' +
+      '<td>' + (s.local_port ? '<button class="btn btn-sm btn-danger" onclick="promptBlockPort(' + s.local_port + ',\'' + esc(s.protocol) + '\', this)">Block Port</button>' : '') + '</td>' +
     '</tr>';
   }).join('');
 }
@@ -251,7 +285,7 @@ function renderWatchdog() {
         '<span class="muted">' + esc(a.timestamp) + '</span>' +
         '<div class="muted">' + esc(a.summary) + '</div>' +
       '</div>' +
-      (a.acknowledged ? '<span class="badge b-tag">ACKED</span>' : '<button class="btn btn-sm" onclick="ackAlert(\'' + esc(a.id) + '\')">Acknowledge</button>') +
+      (a.acknowledged ? '<span class="badge b-tag">ACKED</span>' : '<button class="btn btn-sm" onclick="ackAlert(\'' + esc(a.id) + '\', this)">Acknowledge</button>') +
     '</div>';
   }).join('');
 }
@@ -262,15 +296,93 @@ function renderTrust() {
   const dirs = al.trusted_dirs || [];
   tdEl.innerHTML = dirs.length ? dirs.map(d =>
     '<div class="list-item"><div><div class="mono">' + esc(d.path) + '</div><div class="muted">' + esc(d.reason || '') + '</div></div>' +
-    '<button class="btn btn-sm btn-danger" onclick="removeTrustedDir(' + JSON.stringify(d.path) + ')">Remove</button></div>'
+    '<button class="btn btn-sm btn-danger" onclick="removeTrustedDir(' + esc(JSON.stringify(d.path)) + ', this)">Remove</button></div>'
   ).join('') : '<div class="muted">No trusted dev folders configured.</div>';
 
   const alEl = document.getElementById('allowlistList');
   const entries = al.entries || [];
   alEl.innerHTML = entries.length ? entries.map(e =>
     '<div class="list-item"><div><div class="mono">' + esc(e.path) + '</div><div class="muted mono">' + esc(e.sha256.slice(0, 20)) + '... ' + esc(e.note || '') + '</div></div>' +
-    '<button class="btn btn-sm btn-danger" onclick="removeAllowlist(\'' + esc(e.id) + '\')">Remove</button></div>'
+    '<button class="btn btn-sm btn-danger" onclick="removeAllowlist(\'' + esc(e.id) + '\', this)">Remove</button></div>'
   ).join('') : '<div class="muted">No SHA-256 allowlist pins yet.</div>';
+}
+
+
+// ---------- Live activity banner + progress bar ----------
+function fmtSecs(ms) { return (ms / 1000).toFixed(1) + 's'; }
+
+function setBanner(state, title, stage, percent, elapsedMs) {
+  const b = document.getElementById('activityBanner');
+  if (!b) return;
+  b.className = 'activity-banner ' + state;
+  document.getElementById('actTitle').textContent = title || '';
+  document.getElementById('actStage').textContent = stage || '';
+  const bar = document.getElementById('actBar');
+  const pct = document.getElementById('actPct');
+  if (percent == null) { bar.classList.add('indeterminate'); bar.style.width = '100%'; pct.textContent = ''; }
+  else { bar.classList.remove('indeterminate'); bar.style.width = Math.max(2, Math.min(100, percent)) + '%'; pct.textContent = Math.round(percent) + '%'; }
+  document.getElementById('actElapsed').textContent = elapsedMs != null ? fmtSecs(elapsedMs) : '';
+  if (state !== 'running') {
+    clearTimeout(window._bannerHide);
+    window._bannerHide = setTimeout(() => { if (!BUSY_TASK) b.className = 'activity-banner hidden'; }, state === 'error' ? 12000 : 4000);
+  }
+}
+
+function renderActivity(task, recent) {
+  if (task && task.running) {
+    setBanner('running', task.name, task.stage + (task.detail ? ' — ' + task.detail : ''), task.indeterminate ? null : task.percent, task.elapsed_ms);
+  }
+  const list = document.getElementById('recentList');
+  const last = document.getElementById('recentLast');
+  if (!list || !recent) return;
+  if (!recent.length) { last.textContent = 'No actions yet'; list.innerHTML = ''; return; }
+  const line = e => (e.ok ? '✔ ' : '✖ ') + e.name + (e.ok ? ' finished' : ' failed') + ' in ' + fmtSecs(e.duration_ms) + ' — ' + e.detail;
+  last.textContent = line(recent[0]) + ' · ' + new Date(recent[0].finished_at).toLocaleTimeString();
+  list.innerHTML = recent.map(e => '<li class="' + (e.ok ? 'ok' : 'bad') + '"><span class="muted">' + esc(new Date(e.finished_at).toLocaleTimeString()) + '</span> ' + esc(line(e)) + '</li>').join('');
+}
+
+async function pollActivity() {
+  try {
+    const res = await fetch('/api/activity', { cache: 'no-store' });
+    const a = await res.json();
+    if (a.active_task && a.active_task.running) renderActivity(a.active_task, a.recent_activity);
+    else if (BUSY_TASK) setBanner('running', BUSY_TASK, 'Finishing…', null, performance.now() - LOCAL_START);
+  } catch (e) { /* the main request reports connection errors */ }
+}
+
+// runAction: spinner + disabled button + banner + toast for ANY click.
+// opts.tracked => long server task, poll /api/activity every 400 ms.
+async function runAction(btn, busyLabel, fn, opts) {
+  opts = opts || {};
+  if (btn && btn.disabled) return;
+  const orig = btn ? btn.innerHTML : '';
+  if (btn) { btn.disabled = true; btn.classList.add('busy'); btn.innerHTML = '<span class="spinner"></span>' + esc(busyLabel); }
+  LOCAL_START = performance.now();
+  if (opts.tracked) {
+    BUSY_TASK = opts.title || busyLabel;
+    document.querySelectorAll('[data-long]').forEach(b => { if (b !== btn) b.disabled = true; });
+    setBanner('running', BUSY_TASK, 'Starting…', null, 0);
+    showToast(BUSY_TASK + ' started — progress is shown in the bar at the top', 'info');
+    clearInterval(POLL_TIMER); clearInterval(ELAPSED_TIMER);
+    POLL_TIMER = setInterval(pollActivity, 400);
+    ELAPSED_TIMER = setInterval(() => { const el = document.getElementById('actElapsed'); if (el && BUSY_TASK) el.textContent = fmtSecs(performance.now() - LOCAL_START); }, 100);
+  }
+  try {
+    const msg = await fn();
+    const secs = fmtSecs(performance.now() - LOCAL_START);
+    if (opts.tracked) setBanner('done', BUSY_TASK + ' finished in ' + secs, msg || 'Done', 100, performance.now() - LOCAL_START);
+    if (msg !== false) showToast((msg || 'Done') + (opts.tracked ? ' (' + secs + ')' : ''), opts.warn ? 'warn' : 'success');
+  } catch (e) {
+    if (opts.tracked) setBanner('error', (BUSY_TASK || busyLabel) + ' failed', e.message, 100, performance.now() - LOCAL_START);
+    showToast(e.message, 'error');
+  } finally {
+    if (opts.tracked) {
+      clearInterval(POLL_TIMER); clearInterval(ELAPSED_TIMER); BUSY_TASK = null;
+      document.querySelectorAll('[data-long]').forEach(b => { if (!b.classList.contains('busy')) b.disabled = false; });
+    }
+    if (btn) { btn.disabled = false; btn.classList.remove('busy'); btn.innerHTML = orig; }
+    try { await refresh(); } catch (e) { showToast(e.message, 'error'); }
+  }
 }
 
 function openModal(title, msg, cmd, fn) {
@@ -286,27 +398,36 @@ function closeModal() {
   PENDING_ACTION = null;
 }
 
-window.copyText = function(txt) {
-  navigator.clipboard.writeText(txt).then(() => showToast('Copied to clipboard'));
-};
-
-window.trustBinary = async function(idx) {
+function copyToClipboard(txt) {
+  if (navigator.clipboard && window.isSecureContext) {
+    return navigator.clipboard.writeText(txt).then(() => showToast('Copied to clipboard'), e => showToast('Copy failed: ' + e.message, 'error'));
+  }
+  const ta = document.createElement('textarea');
+  ta.value = txt; document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); showToast('Copied to clipboard'); } catch (e) { showToast('Copy failed: ' + e.message, 'error'); }
+  ta.remove();
+}
+window.copyText = copyToClipboard;
+window.copyCmds = function(idx) {
   const f = window._filteredFindings[idx];
-  try {
-    await apiPost('/api/allowlist/add', { sha256: f.target.sha256, path: f.target.path, signer: f.target.signer || '', note: 'Trusted from UI' });
-    showToast('Pinned SHA-256 allowlist entry for ' + f.target.process_name);
-    await refresh();
-  } catch (e) { showToast(e.message, true); }
+  copyToClipboard(((f.provenance && f.provenance.remediation_cmds) || []).join('\n'));
 };
 
-window.trustParentDir = async function(idx) {
+window.trustBinary = function(idx, btn) {
+  const f = window._filteredFindings[idx];
+  return runAction(btn, 'Pinning…', async () => {
+    await apiPost('/api/allowlist/add', { sha256: f.target.sha256, path: f.target.path, signer: f.target.signer || '', note: 'Trusted from UI' });
+    return 'Pinned SHA-256 allowlist entry for ' + f.target.process_name;
+  });
+};
+
+window.trustParentDir = function(idx, btn) {
   const f = window._filteredFindings[idx];
   const dir = parentFolder(f.target.path);
-  try {
+  return runAction(btn, 'Adding…', async () => {
     await apiPost('/api/trusted-dirs/add', { path: dir, reason: 'Added from finding ' + f.target.process_name });
-    showToast('Added trusted dev folder: ' + dir);
-    await refresh();
-  } catch (e) { showToast(e.message, true); }
+    return 'Added trusted dev folder: ' + dir;
+  });
 };
 
 window.promptKill = function(idx) {
@@ -317,46 +438,56 @@ window.promptKill = function(idx) {
     cmd,
     async () => {
       const res = await apiPost('/api/action/kill', { pid: f.target.pid, path: f.target.path || '' });
-      showToast(res.message + (res.needs_elevation ? ' — Command: ' + res.command : ''), !res.ok);
+      if (!res.ok) throw new Error(res.message + (res.needs_elevation ? ' — run as admin: ' + res.command : ''));
+      return res.message;
     });
 };
 
-window.promptBlockIP = async function(ip) {
-  const prev = await apiPost('/api/action/block-ip', { ip, preview: true });
-  openModal('Block Remote IP ' + ip + '?', 'This will add an outbound OS firewall block rule using the command below:', prev.command,
-    async () => {
-      const res = await apiPost('/api/action/block-ip', { ip, preview: false });
-      showToast(res.message + (res.needs_elevation ? ' — Copy: ' + res.command : ''), !res.ok);
-    });
+window.promptBlockIP = function(ip, btn) {
+  return runAction(btn, 'Preparing…', async () => {
+    const prev = await apiPost('/api/action/block-ip', { ip, preview: true });
+    openModal('Block Remote IP ' + ip + '?', 'This will add an outbound OS firewall block rule using the command below:', prev.command,
+      async () => {
+        const res = await apiPost('/api/action/block-ip', { ip, preview: false });
+        if (!res.ok) throw new Error(res.message + (res.needs_elevation ? ' — run as admin: ' + res.command : ''));
+        return res.message;
+      });
+    return false;
+  });
 };
 
-window.promptBlockPort = async function(port, proto) {
-  const prev = await apiPost('/api/action/block-port', { port, protocol: proto, preview: true });
-  openModal('Block Local Port ' + port + '/' + proto + '?', 'This will add an inbound OS firewall block rule using the command below:', prev.command,
-    async () => {
-      const res = await apiPost('/api/action/block-port', { port, protocol: proto, preview: false });
-      showToast(res.message + (res.needs_elevation ? ' — Copy: ' + res.command : ''), !res.ok);
-    });
+window.promptBlockPort = function(port, proto, btn) {
+  return runAction(btn, 'Preparing…', async () => {
+    const prev = await apiPost('/api/action/block-port', { port, protocol: proto, preview: true });
+    openModal('Block Local Port ' + port + '/' + proto + '?', 'This will add an inbound OS firewall block rule using the command below:', prev.command,
+      async () => {
+        const res = await apiPost('/api/action/block-port', { port, protocol: proto, preview: false });
+        if (!res.ok) throw new Error(res.message + (res.needs_elevation ? ' — run as admin: ' + res.command : ''));
+        return res.message;
+      });
+    return false;
+  });
 };
 
-window.ackAlert = async function(id) {
-  await apiPost('/api/watchdog/ack', { id });
-  await refresh();
+window.ackAlert = function(id, btn) {
+  return runAction(btn, 'Acknowledging…', async () => { await apiPost('/api/watchdog/ack', { id }); return 'Alert acknowledged'; });
 };
 
-window.removeTrustedDir = async function(p) {
-  await apiPost('/api/trusted-dirs/remove', { path: p });
-  showToast('Removed trusted folder: ' + p);
-  await refresh();
+window.removeTrustedDir = function(p, btn) {
+  return runAction(btn, 'Removing…', async () => { await apiPost('/api/trusted-dirs/remove', { path: p }); return 'Removed trusted folder: ' + p; });
 };
 
-window.removeAllowlist = async function(id) {
-  await apiPost('/api/allowlist/remove', { id });
-  showToast('Removed allowlist entry ' + id);
-  await refresh();
+window.removeAllowlist = function(id, btn) {
+  return runAction(btn, 'Removing…', async () => { await apiPost('/api/allowlist/remove', { id }); return 'Removed allowlist entry ' + id; });
 };
 
-// Wire up UI events
+// ---------- Wire up UI events ----------
+function on(id, fn) {
+  const el = document.getElementById(id);
+  if (!el) { showToast('UI wiring error: missing #' + id, 'error'); return; }
+  el.addEventListener('click', ev => fn(el, ev));
+}
+
 document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', () => {
   document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
   document.querySelectorAll('.panel').forEach(x => x.classList.add('hidden'));
@@ -377,65 +508,72 @@ document.getElementById('portSearch').addEventListener('input', renderSockets);
 document.getElementById('onlyListenCb').addEventListener('change', renderSockets);
 document.getElementById('onlyLanCb').addEventListener('change', renderSockets);
 
-document.getElementById('modalCancel').addEventListener('click', closeModal);
-document.getElementById('modalConfirm').addEventListener('click', async () => {
+document.getElementById('modalCancel').addEventListener('click', () => { closeModal(); showToast('Cancelled', 'info'); });
+on('modalConfirm', btn => {
   const fn = PENDING_ACTION;
   closeModal();
-  if (fn) { try { await fn(); await refresh(); } catch (e) { showToast(e.message, true); } }
+  if (fn) runAction(null, '', fn);
 });
 
-document.getElementById('btnScanLocal').addEventListener('click', async () => {
-  showToast('Running local security audit...');
-  try { await apiPost('/api/scan/local'); showToast('Local scan complete'); await refresh(); } catch (e) { showToast(e.message, true); }
-});
-document.getElementById('btnScanNet').addEventListener('click', async () => {
-  showToast('Scanning LAN...');
-  try { await apiPost('/api/scan/net', { cidr: document.getElementById('netCidrInput').value, ports: document.getElementById('netPortsSelect').value }); showToast('LAN scan complete'); await refresh(); } catch (e) { showToast(e.message, true); }
-});
-document.getElementById('btnScanNetCustom').addEventListener('click', () => document.getElementById('btnScanNet').click());
-document.getElementById('btnUpdateIntel').addEventListener('click', async () => {
-  showToast('Updating threat-intel feeds...');
-  try { const r = await apiPost('/api/intel/update'); showToast(r.ok ? 'Threat intel updated' : ('Partial/failed: ' + r.error), !r.ok); await refresh(); } catch (e) { showToast(e.message, true); }
-});
-document.getElementById('btnSaveBase').addEventListener('click', async () => {
-  try { const r = await apiPost('/api/baseline/save', { mode: 'local' }); showToast('Saved baseline: ' + r.path); } catch (e) { showToast(e.message, true); }
-});
-document.getElementById('btnDiffBase').addEventListener('click', async () => {
-  try { const r = await apiPost('/api/baseline/diff', { mode: 'local' }); showToast('Baseline diff found ' + r.diff_count + ' change(s)'); await refresh(); } catch (e) { showToast(e.message, true); }
-});
-document.getElementById('btnWdStart').addEventListener('click', async () => {
-  try {
-    await apiPost('/api/watchdog/start', {
-      mode: document.getElementById('wdMode').value,
-      interval_min: parseInt(document.getElementById('wdInterval').value, 10),
-      cidr: document.getElementById('netCidrInput').value,
-      notify: document.getElementById('wdNotify').checked
-    });
-    showToast('Watchdog started');
-    await refresh();
-  } catch (e) { showToast(e.message, true); }
-});
-document.getElementById('btnWdStop').addEventListener('click', async () => {
-  await apiPost('/api/watchdog/stop'); showToast('Watchdog stopped'); await refresh();
-});
-document.getElementById('btnWdTick').addEventListener('click', async () => {
-  showToast('Running watchdog check...');
-  try { const r = await apiPost('/api/watchdog/tick'); showToast('Watchdog check complete: ' + (r.tick.new_alerts || []).length + ' new alert(s)'); await refresh(); } catch (e) { showToast(e.message, true); }
-});
-document.getElementById('btnWdAccept').addEventListener('click', async () => {
-  try { await apiPost('/api/watchdog/accept-baseline'); showToast('Accepted current state into watchdog baseline'); await refresh(); } catch (e) { showToast(e.message, true); }
-});
-document.getElementById('btnWdAckAll').addEventListener('click', async () => {
-  await apiPost('/api/watchdog/ack', { id: 'all' }); showToast('All alerts acknowledged'); await refresh();
-});
-document.getElementById('btnAddTrustedDir').addEventListener('click', async () => {
-  try {
-    await apiPost('/api/trusted-dirs/add', { path: document.getElementById('tdPathInput').value, reason: document.getElementById('tdReasonInput').value });
-    document.getElementById('tdPathInput').value = '';
-    document.getElementById('tdReasonInput').value = '';
-    showToast('Added trusted dev folder');
-    await refresh();
-  } catch (e) { showToast(e.message, true); }
-});
+on('btnScanLocal', btn => runAction(btn, 'Scanning…', async () => {
+  const r = await apiPost('/api/scan/local');
+  const s = (r.report && r.report.summary) || {};
+  return 'Local scan finished — ' + (s.total != null ? s.total : ((r.report && r.report.findings) || []).length) + ' finding(s)';
+}, { tracked: true, title: 'Local scan' }));
 
-refresh();
+on('btnScanNet', btn => runAction(btn, 'Scanning…', async () => {
+  const r = await apiPost('/api/scan/net', { cidr: document.getElementById('netCidrInput').value, ports: document.getElementById('netPortsSelect').value });
+  const hosts = (r.report && r.report.network && r.report.network.hosts) || [];
+  return 'LAN scan finished' + (hosts.length ? ' — ' + hosts.length + ' device(s)' : '');
+}, { tracked: true, title: 'Network scan' }));
+on('btnScanNetCustom', () => document.getElementById('btnScanNet').click());
+
+on('btnUpdateIntel', btn => runAction(btn, 'Updating…', async () => {
+  const r = await apiPost('/api/intel/update');
+  if (!r.ok) throw new Error('Threat feed update partial/failed: ' + r.error);
+  return 'Threat intel updated (' + ((r.meta && r.meta.feeds) || []).length + ' feeds)';
+}, { tracked: true, title: 'Update threat feeds' }));
+
+on('btnSaveBase', btn => runAction(btn, 'Saving…', async () => {
+  const r = await apiPost('/api/baseline/save', { mode: 'local' }); return 'Saved baseline: ' + r.path;
+}));
+on('btnDiffBase', btn => runAction(btn, 'Comparing…', async () => {
+  const r = await apiPost('/api/baseline/diff', { mode: 'local' }); return 'Baseline diff found ' + r.diff_count + ' change(s)';
+}));
+on('btnWdStart', btn => runAction(btn, 'Starting…', async () => {
+  await apiPost('/api/watchdog/start', {
+    mode: document.getElementById('wdMode').value,
+    interval_min: parseInt(document.getElementById('wdInterval').value, 10),
+    cidr: document.getElementById('netCidrInput').value,
+    notify: document.getElementById('wdNotify').checked
+  });
+  return 'Watchdog started';
+}));
+on('btnWdStop', btn => runAction(btn, 'Stopping…', async () => { await apiPost('/api/watchdog/stop'); return 'Watchdog stopped'; }));
+on('btnWdTick', btn => runAction(btn, 'Checking…', async () => {
+  const r = await apiPost('/api/watchdog/tick');
+  return 'Watchdog check complete: ' + ((r.tick && r.tick.new_alerts) || []).length + ' new alert(s)';
+}, { tracked: true, title: 'Watchdog check' }));
+on('btnWdAccept', btn => runAction(btn, 'Accepting…', async () => { await apiPost('/api/watchdog/accept-baseline'); return 'Accepted current state into watchdog baseline'; }));
+on('btnWdAckAll', btn => runAction(btn, 'Acknowledging…', async () => { await apiPost('/api/watchdog/ack', { id: 'all' }); return 'All alerts acknowledged'; }));
+on('btnAddTrustedDir', btn => runAction(btn, 'Adding…', async () => {
+  const p = document.getElementById('tdPathInput').value.trim();
+  if (!p) throw new Error('Enter a folder path first');
+  await apiPost('/api/trusted-dirs/add', { path: p, reason: document.getElementById('tdReasonInput').value });
+  document.getElementById('tdPathInput').value = '';
+  document.getElementById('tdReasonInput').value = '';
+  return 'Added trusted dev folder: ' + p;
+}));
+document.querySelectorAll('a[href^="/api/export/"]').forEach(a => a.addEventListener('click', () => showToast('Downloading ' + a.textContent.trim() + '…', 'info')));
+on('recentToggle', () => document.getElementById('recentPanel').classList.toggle('open'));
+
+refresh().then(() => {
+  if (STATE && STATE.active_task && STATE.active_task.running) {
+    // A task started elsewhere (other tab / CLI watchdog) — follow it.
+    POLL_TIMER = setInterval(async () => {
+      const res = await fetch('/api/activity', { cache: 'no-store' }); const a = await res.json();
+      if (a.active_task) renderActivity(a.active_task, a.recent_activity);
+      else { clearInterval(POLL_TIMER); setBanner('done', 'Background task finished', '', 100); refresh(); }
+    }, 400);
+  }
+}).catch(e => { showToast('Could not load status: ' + e.message, 'error'); setBanner('error', 'Could not load status', e.message, 100); });

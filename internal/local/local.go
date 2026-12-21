@@ -21,7 +21,12 @@ type Options struct {
 	SkipHash    bool
 	TrustedDirs []string
 	ResolveDNS  bool
+	// Progress, if set, receives coarse percent/stage updates during the scan.
+	Progress ProgressFunc
 }
+
+// ProgressFunc receives scan progress updates (0-100) and a human-readable stage.
+type ProgressFunc func(percent int, stage string)
 
 // Result contains the collected machine data and evaluated findings.
 type Result struct {
@@ -40,7 +45,13 @@ func Run(ctx context.Context, opts Options, db *intel.Database) (*Result, error)
 	hostname, _ := os.Hostname()
 	hasher := NewHashCache()
 
-	procs, sockets, persistence, warnings, err := collectPlatform(ctx, hasher, opts.SkipHash)
+	report := func(p int, st string) {
+		if opts.Progress != nil {
+			opts.Progress(p, st)
+		}
+	}
+	report(10, "Collecting processes & listening ports")
+	procs, sockets, persistence, warnings, err := collectPlatform(ctx, hasher, opts.SkipHash, report)
 	if err != nil {
 		return nil, err
 	}
@@ -61,6 +72,7 @@ func Run(ctx context.Context, opts Options, db *intel.Database) (*Result, error)
 		}
 	}
 
+	report(90, "Scoring findings & building report")
 	findings := rules.EvaluateLocalWithOptions(procs, sockets, persistence, db, rules.EvalOptions{
 		TrustedDirs: opts.TrustedDirs,
 		ResolveDNS:  opts.ResolveDNS,

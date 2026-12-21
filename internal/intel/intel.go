@@ -94,6 +94,11 @@ func IntelDir(dataDir string) string {
 
 // Update downloads all feeds into dataDir/intel/ atomically, tolerating partial failures.
 func Update(ctx context.Context, dataDir string, feeds []FeedSpec, client *http.Client) (Metadata, error) {
+	return UpdateWithProgress(ctx, dataDir, feeds, client, nil)
+}
+
+// UpdateWithProgress is Update with an optional per-feed progress callback.
+func UpdateWithProgress(ctx context.Context, dataDir string, feeds []FeedSpec, client *http.Client, progress func(percent int, stage string)) (Metadata, error) {
 	if len(feeds) == 0 {
 		feeds = DefaultFeeds()
 	}
@@ -119,7 +124,10 @@ func Update(ctx context.Context, dataDir string, feeds []FeedSpec, client *http.
 	}
 	succeeded := 0
 
-	for _, spec := range feeds {
+	for i, spec := range feeds {
+		if progress != nil {
+			progress(5+(i*90)/len(feeds), fmt.Sprintf("Fetching %s (%d/%d)", spec.Name, i+1, len(feeds)))
+		}
 		st := FeedStatus{
 			Name:     spec.Name,
 			Kind:     spec.Kind,

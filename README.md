@@ -1,6 +1,13 @@
-# netvigil (v1.1.0)
+# netvigil (v1.1.1)
 
 `netvigil` is a standalone, zero-external-dependency Go CLI and local web dashboard for auditing **individual machines** (Windows & Linux), **local NAT/LAN networks**, and running a **periodic watchdog** for strange new ports, processes, LAN devices, and threat-intel matches.
+
+## What's New in v1.1.1
+
+- **Live feedback in `netvigil ui`:** a sticky activity banner with a real progress bar, current stage and elapsed time for Local Scan, LAN Scan, Update Threat Feeds and Watchdog checks; spinners on every clicked button; a toast stack (green/amber/red, 5 s auto-dismiss, ×) for every action; and a "Recent activity" footer with the last 10 actions.
+- New `GET /api/activity` (also in `/api/status` as `active_task` / `recent_activity`); status never blocks while a scan runs, and a second long task gets a clear "already running" message.
+- Same-origin check accepts `localhost`, `127.0.0.1` and `[::1]` interchangeably on the same port; every rejected request and JS error is shown in the UI.
+- Fixed broken "Copy Commands" and "Remove" (trusted folder) buttons; faster Windows process owner lookup.
 
 ## What's New in v1.1.0
 

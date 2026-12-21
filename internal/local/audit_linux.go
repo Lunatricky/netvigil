@@ -19,11 +19,13 @@ import (
 	"netvigil/internal/score"
 )
 
-func collectPlatform(ctx context.Context, hasher *HashCache, skipHash bool) ([]rules.Process, []rules.Socket, []rules.Persistence, []string, error) {
+func collectPlatform(ctx context.Context, hasher *HashCache, skipHash bool, report func(int, string)) ([]rules.Process, []rules.Socket, []rules.Persistence, []string, error) {
 	var warnings []string
 	procs, inodeToPID, pidToName := readLinuxProcesses(hasher, skipHash)
+	report(45, "Hashing binaries & checking package ownership")
 	enrichLinuxPackages(ctx, procs)
 	sockets := readLinuxSockets(inodeToPID, pidToName)
+	report(75, "Checking persistence & threat feeds")
 	persistence := readLinuxPersistence(hasher, skipHash)
 	if os.Geteuid() != 0 {
 		warnings = append(warnings, "Running without root privileges: some process executables and socket-to-PID mappings may be unreadable.")
