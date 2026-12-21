@@ -26,7 +26,7 @@
   - Auto-saves an initial baseline on first run, deduplicates repeated alerts across ticks, and writes structured alerts to `~/.netvigil/alerts.jsonl` (rolling 500-entry cap).
   - Optional desktop notifications (`--notify`) and JSON webhook POSTs (`--webhook`).
 - **Trusted Dev Folders (`netvigil trust-dir`) & Context-Aware Scoring:**
-  - Trust your own source/build directories (e.g. `C:\Users\Morto\source\repos`) so unsigned rebuilds stay quiet — while threat-intel hits, persistence, and risky LAN-exposed listeners **still alert**.
+  - Trust your own source/build directories (e.g. `C:\Users\[UserName]\source\repos`) so unsigned rebuilds stay quiet — while threat-intel hits, persistence, and risky LAN-exposed listeners **still alert**.
   - Interactively launched unsigned apps (e.g. a friend's tool) surface cleanly as Low/Medium with full MOTW/ancestry provenance and a one-click **Trust (Pin SHA-256)** button in the UI.
 
 ## Quick Start

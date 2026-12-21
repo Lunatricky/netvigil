@@ -14,7 +14,7 @@ func TestIsVerifiedOS(t *testing.T) {
 		{"SysWOW64 vendor MS", VerifiedInput{GOOS: "windows", PID: 901, Name: "x.exe", ExePath: `c:\windows\syswow64\x.exe`, SignatureStatus: "Valid", Vendor: "Microsoft Corporation"}, true},
 		{"System32 unsigned", VerifiedInput{GOOS: "windows", PID: 902, Name: "svchost.exe", ExePath: `C:\Windows\System32\svchost.exe`, SignatureStatus: "NotSigned"}, false},
 		{"System32 valid non-MS", VerifiedInput{GOOS: "windows", PID: 903, Name: "evil.exe", ExePath: `C:\Windows\System32\evil.exe`, SignatureStatus: "Valid", Publisher: "Evil Corp"}, false},
-		{"fake temp svchost", VerifiedInput{GOOS: "windows", PID: 904, Name: "svchost.exe", ExePath: `C:\Users\Morto\AppData\Local\Temp\svchost.exe`, SignatureStatus: "Valid", Publisher: "Microsoft Windows", Service: "TermService", LaunchContext: "service"}, false},
+		{"fake temp svchost", VerifiedInput{GOOS: "windows", PID: 904, Name: "svchost.exe", ExePath: `C:\Users\[UserName]\AppData\Local\Temp\svchost.exe`, SignatureStatus: "Valid", Publisher: "Microsoft Windows", Service: "TermService", LaunchContext: "service"}, false},
 		{"unsigned app on 445", VerifiedInput{GOOS: "windows", PID: 905, Name: "smbtool.exe", ExePath: `C:\Tools\smbtool.exe`, SignatureStatus: "NotSigned"}, false},
 		{"fake PID 4 name", VerifiedInput{GOOS: "windows", PID: 4, Name: "malware.exe"}, false},
 		{"unelevated svchost TermService", VerifiedInput{GOOS: "windows", PID: 1234, Name: "svchost.exe", Service: "TermService", LaunchContext: "service"}, true},

@@ -63,7 +63,7 @@ func TestTrustedDirsBoundaryAndCaseSafety(t *testing.T) {
 	if _, err := store.AddTrustedDir("/home/dev/repos/", "my repos"); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if _, err := store.AddTrustedDir(`C:\Users\Morto\source\repos`, "windows repos"); err != nil {
+	if _, err := store.AddTrustedDir(`C:\Users\[UserName]\source\repos`, "windows repos"); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -73,10 +73,10 @@ func TestTrustedDirsBoundaryAndCaseSafety(t *testing.T) {
 	if _, ok := store.IsInTrustedDir("/home/dev/repos-evil/malware"); ok {
 		t.Fatal("path boundary violation: /repos must NOT match /repos-evil")
 	}
-	if _, ok := store.IsInTrustedDir(`c:\users\morto\SOURCE\REPOS\mytool\bin\tool.exe`); !ok {
+	if _, ok := store.IsInTrustedDir(`c:\users\[username]\SOURCE\REPOS\mytool\bin\tool.exe`); !ok {
 		t.Fatal("expected case-insensitive Windows trusted dir match")
 	}
-	if _, ok := store.IsInTrustedDir(`C:\Users\Morto\source\repos2\evil.exe`); ok {
+	if _, ok := store.IsInTrustedDir(`C:\Users\[UserName]\source\repos2\evil.exe`); ok {
 		t.Fatal("path boundary violation on Windows path")
 	}
 

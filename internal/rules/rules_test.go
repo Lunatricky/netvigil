@@ -64,18 +64,18 @@ func TestContextAwareUserLaunchedAndTrustedDevDirs(t *testing.T) {
 		{PID: 10, PPID: 1, Name: "explorer.exe", ExePath: `C:\Windows\explorer.exe`, Signed: true, Signer: "Microsoft Corporation"},
 		{
 			PID: 20, PPID: 10, Name: "friendtool.exe",
-			ExePath: `C:\Users\Morto\Downloads\friendtool.exe`,
+			ExePath: `C:\Users\[UserName]\Downloads\friendtool.exe`,
 			MOTW:    &score.MOTWInfo{ZoneID: 3, ZoneName: "Internet", HostURL: "https://example.com/friendtool.exe"},
 		},
-		{PID: 30, PPID: 10, Name: "myserver.exe", ExePath: `C:\Users\Morto\source\repos\myproj\tmp\myserver.exe`},
-		{PID: 40, PPID: 10, Name: "compromised.exe", ExePath: `C:\Users\Morto\source\repos\myproj\compromised.exe`, SHA256: badHash},
+		{PID: 30, PPID: 10, Name: "myserver.exe", ExePath: `C:\Users\[UserName]\source\repos\myproj\tmp\myserver.exe`},
+		{PID: 40, PPID: 10, Name: "compromised.exe", ExePath: `C:\Users\[UserName]\source\repos\myproj\compromised.exe`, SHA256: badHash},
 	}
 	sockets := []Socket{
 		{Protocol: "tcp", LocalIP: "0.0.0.0", LocalPort: 6379, State: "LISTEN", PID: 30, ProcessName: "myserver.exe"},
 	}
 
 	findings := EvaluateLocalWithOptions(procs, sockets, nil, db, EvalOptions{
-		TrustedDirs: []string{`C:\Users\Morto\source\repos`},
+		TrustedDirs: []string{`C:\Users\[UserName]\source\repos`},
 	})
 
 	var foundFriend, foundCleanDev, foundBadDev, foundLanPort bool

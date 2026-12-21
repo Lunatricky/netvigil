@@ -24,7 +24,7 @@ func TestSuspiciousParentChildSpawns(t *testing.T) {
 		// Game -> external app outside game folder (Tier 2: 35-50)
 		{PID: 304, PPID: 200, Name: "SomeTool.exe", ExePath: `C:\Tools\SomeTool\SomeTool.exe`, Signed: true, Meta: score.BinaryMeta{SignatureStatus: "Valid", Publisher: "Acme"}},
 		// Game -> unsigned binary in AppData\Local\Temp (Tier 1: >= 75)
-		{PID: 305, PPID: 200, Name: "dropper.exe", ExePath: `C:\Users\Morto\AppData\Local\Temp\dropper.exe`, Signed: false, Meta: score.BinaryMeta{SignatureStatus: "NotSigned"}},
+		{PID: 305, PPID: 200, Name: "dropper.exe", ExePath: `C:\Users\[UserName]\AppData\Local\Temp\dropper.exe`, Signed: false, Meta: score.BinaryMeta{SignatureStatus: "NotSigned"}},
 		// Browser -> cmd.exe and mshta.exe (Tier 1: >= 75)
 		{PID: 400, PPID: 1, Name: "chrome.exe", ExePath: `C:\Program Files\Google\Chrome\Application\chrome.exe`, Signed: true},
 		{PID: 401, PPID: 400, Name: "cmd.exe", ExePath: `C:\Windows\System32\cmd.exe`, CmdLine: "cmd.exe /c whoami", Signed: true},
