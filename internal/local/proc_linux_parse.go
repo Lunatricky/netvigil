@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"netguard/internal/rules"
+	"netvigil/internal/rules"
 )
 
 // ProcSocketEntry is a raw parsed line from /proc/net/{tcp,tcp6,udp,udp6}.

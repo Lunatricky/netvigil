@@ -9,7 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"netguard/internal/score"
+	"netvigil/internal/allowlist"
+	"netvigil/internal/score"
 )
 
 // ProcessSnap is a minimal baseline snapshot of a running process binary.
@@ -24,6 +25,7 @@ type ListenerSnap struct {
 	Protocol    string `json:"protocol"`
 	LocalIP     string `json:"local_ip"`
 	LocalPort   int    `json:"local_port"`
+	BindScope   string `json:"bind_scope,omitempty"`
 	ProcessName string `json:"process_name,omitempty"`
 }
 
@@ -48,6 +50,7 @@ type HostSnap struct {
 	IP       string `json:"ip"`
 	Hostname string `json:"hostname,omitempty"`
 	MAC      string `json:"mac,omitempty"`
+	Vendor   string `json:"vendor,omitempty"`
 	Ports    []int  `json:"ports"`
 }
 
@@ -116,13 +119,29 @@ func Load(path string) (Baseline, error) {
 	return b, nil
 }
 
-// DiffLocal compares a current LocalSnapshot against a saved baseline and returns diff findings.
+// DiffLocal compares a current LocalSnapshot against a saved baseline.
 func DiffLocal(base, curr LocalSnapshot) []score.Finding {
+	return DiffLocalWithTrustedDirs(base, curr, nil)
+}
+
+// DiffLocalWithTrustedDirs compares a current LocalSnapshot against a saved baseline,
+// suppressing hash-rebuild and new-binary noise for executables inside trusted dev folders
+// while still flagging new LAN-exposed listeners and new persistence entries.
+func DiffLocalWithTrustedDirs(base, curr LocalSnapshot, trustedDirs []string) []score.Finding {
 	var findings []score.Finding
 	seq := 0
 	nextID := func() string {
 		seq++
 		return fmt.Sprintf("diff-local-%04d", seq)
+	}
+
+	inTrusted := func(p string) bool {
+		for _, td := range trustedDirs {
+			if allowlist.PathInDir(p, td) {
+				return true
+			}
+		}
+		return false
 	}
 
 	// 1. Process hashes: index baseline by normalized exe path (or name if path empty).
@@ -144,6 +163,11 @@ func DiffLocal(base, curr LocalSnapshot) []score.Finding {
 			continue
 		}
 		seenProc[dedup] = true
+
+		// Binaries inside a trusted dev directory are expected to rebuild/change SHA-256.
+		if inTrusted(p.ExePath) {
+			continue
+		}
 
 		hashes, existed := baseProcByPath[key]
 		if !existed {
@@ -197,7 +221,7 @@ func DiffLocal(base, curr LocalSnapshot) []score.Finding {
 		}
 	}
 
-	// 2. Newly opened listening ports.
+	// 2. Newly opened listening ports (LAN-exposed scores higher than loopback).
 	baseListeners := make(map[string]bool)
 	for _, l := range base.Listeners {
 		baseListeners[listenerKey(l)] = true
@@ -209,11 +233,19 @@ func DiffLocal(base, curr LocalSnapshot) []score.Finding {
 			continue
 		}
 		seenListeners[k] = true
+		scope := l.BindScope
+		if scope == "" {
+			scope = score.ClassifyBindScope(l.LocalIP)
+		}
+		weight := 45
+		if scope == "lan-exposed" {
+			weight = 65
+		}
 		sigs := []score.Signal{
 			{
 				Code:   "baseline_new_listener",
-				Weight: 45,
-				Reason: fmt.Sprintf("Newly opened listening socket %s %s:%d (%s)", strings.ToUpper(l.Protocol), l.LocalIP, l.LocalPort, l.ProcessName),
+				Weight: weight,
+				Reason: fmt.Sprintf("Newly opened %s listening socket %s %s:%d (%s)", scope, strings.ToUpper(l.Protocol), l.LocalIP, l.LocalPort, l.ProcessName),
 			},
 		}
 		pts, sev, reasons := score.Evaluate(sigs)
@@ -222,10 +254,13 @@ func DiffLocal(base, curr LocalSnapshot) []score.Finding {
 			Category: "baseline-diff",
 			Severity: sev,
 			Score:    pts,
-			Title:    fmt.Sprintf("New listening port since baseline: %d/%s", l.LocalPort, l.Protocol),
+			Title:    fmt.Sprintf("New %s listening port since baseline: %d/%s", scope, l.LocalPort, l.Protocol),
 			Summary:  fmt.Sprintf("%s:%d owned by %s", l.LocalIP, l.LocalPort, l.ProcessName),
 			Reasons:  reasons,
 			Signals:  sigs,
+			Provenance: &score.Provenance{
+				BindScope: scope,
+			},
 			Target: score.Target{
 				IP:          l.LocalIP,
 				Port:        l.LocalPort,
@@ -235,7 +270,7 @@ func DiffLocal(base, curr LocalSnapshot) []score.Finding {
 		})
 	}
 
-	// 3. New persistence entries.
+	// 3. New persistence entries (ALWAYS flagged).
 	basePers := make(map[string]bool)
 	for _, p := range base.Persistence {
 		basePers[persKey(p)] = true
@@ -264,6 +299,10 @@ func DiffLocal(base, curr LocalSnapshot) []score.Finding {
 			Summary:  fmt.Sprintf("%s -> %s", p.Source, p.Command),
 			Reasons:  reasons,
 			Signals:  sigs,
+			Provenance: &score.Provenance{
+				LaunchContext:       "persistence",
+				PersistenceTriggers: []string{fmt.Sprintf("%s: %s (%s)", p.Kind, p.Name, p.Source)},
+			},
 			Target: score.Target{
 				Path:    p.Source,
 				CmdLine: p.Command,
@@ -314,6 +353,11 @@ func DiffNetwork(base, curr NetworkSnapshot) []score.Finding {
 				Summary:  fmt.Sprintf("Host %s (%s) with %d open port(s)", h.IP, h.Hostname, len(h.Ports)),
 				Reasons:  reasons,
 				Signals:  sigs,
+				Provenance: &score.Provenance{
+					ReverseDNS: h.Hostname,
+					MAC:        h.MAC,
+					OUIVendor:  h.Vendor,
+				},
 				Target: score.Target{
 					Host: h.Hostname,
 					IP:   h.IP,
@@ -341,6 +385,12 @@ func DiffNetwork(base, curr NetworkSnapshot) []score.Finding {
 					Summary:  fmt.Sprintf("Host %s (%s) opened TCP/%d", h.IP, h.Hostname, port),
 					Reasons:  reasons,
 					Signals:  sigs,
+					Provenance: &score.Provenance{
+						BindScope:  "lan-exposed",
+						ReverseDNS: h.Hostname,
+						MAC:        h.MAC,
+						OUIVendor:  h.Vendor,
+					},
 					Target: score.Target{
 						Host:     h.Hostname,
 						IP:       h.IP,
@@ -391,7 +441,7 @@ func DiffNetwork(base, curr NetworkSnapshot) []score.Finding {
 	return findings
 }
 
-// FormatSummary returns a human-readable summary of a Baseline for "netguard baseline show".
+// FormatSummary returns a human-readable summary of a Baseline for "netvigil baseline show".
 func FormatSummary(b Baseline) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Baseline Mode:     %s\n", b.Mode)
@@ -420,7 +470,7 @@ func FormatSummary(b Baseline) string {
 		fmt.Fprintf(&sb, "Hosts:             %d\n", len(b.Network.Hosts))
 		fmt.Fprintf(&sb, "UPnP Mappings:     %d\n", len(b.Network.UPnP))
 		for _, h := range b.Network.Hosts {
-			fmt.Fprintf(&sb, "  - %s (%s) ports: %v\n", h.IP, h.Hostname, h.Ports)
+			fmt.Fprintf(&sb, "  - %s (%s) [%s] ports: %v\n", h.IP, h.Hostname, h.Vendor, h.Ports)
 		}
 	}
 	return sb.String()

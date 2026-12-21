@@ -8,17 +8,19 @@ import (
 	"strings"
 	"time"
 
-	"netguard/internal/baseline"
-	"netguard/internal/intel"
-	"netguard/internal/rules"
-	"netguard/internal/score"
+	"netvigil/internal/baseline"
+	"netvigil/internal/intel"
+	"netvigil/internal/rules"
+	"netvigil/internal/score"
 )
 
 // Options configures a local machine audit.
 type Options struct {
-	VTAPIKey string
-	VTLimit  int // max hashes to query against VirusTotal (default 4)
-	SkipHash bool
+	VTAPIKey    string
+	VTLimit     int // max hashes to query against VirusTotal (default 4)
+	SkipHash    bool
+	TrustedDirs []string
+	ResolveDNS  bool
 }
 
 // Result contains the collected machine data and evaluated findings.
@@ -43,7 +45,26 @@ func Run(ctx context.Context, opts Options, db *intel.Database) (*Result, error)
 		return nil, err
 	}
 
-	findings := rules.EvaluateLocal(procs, sockets, persistence, db)
+	// Populate bind scope and user on sockets.
+	procByPID := make(map[int]rules.Process, len(procs))
+	for _, p := range procs {
+		procByPID[p.PID] = p
+	}
+	for i := range sockets {
+		if sockets[i].BindScope == "" && strings.ToUpper(sockets[i].State) == "LISTEN" {
+			sockets[i].BindScope = score.ClassifyBindScope(sockets[i].LocalIP)
+		}
+		if sockets[i].User == "" {
+			if p, ok := procByPID[sockets[i].PID]; ok {
+				sockets[i].User = p.User
+			}
+		}
+	}
+
+	findings := rules.EvaluateLocalWithOptions(procs, sockets, persistence, db, rules.EvalOptions{
+		TrustedDirs: opts.TrustedDirs,
+		ResolveDNS:  opts.ResolveDNS,
+	})
 
 	vtChecked := 0
 	if strings.TrimSpace(opts.VTAPIKey) != "" {
@@ -90,7 +111,6 @@ func enrichWithVirusTotal(ctx context.Context, apiKey string, limit int, finding
 				continue
 			}
 			if queries > 0 {
-				// Respect VirusTotal public API rate limit (4 req/min).
 				select {
 				case <-ctx.Done():
 					return queries, warnings
@@ -161,6 +181,7 @@ func (r *Result) ToBaselineSnapshot() baseline.Baseline {
 			Protocol:    s.Protocol,
 			LocalIP:     s.LocalIP,
 			LocalPort:   s.LocalPort,
+			BindScope:   score.ClassifyBindScope(s.LocalIP),
 			ProcessName: s.ProcessName,
 		})
 	}

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"netguard/internal/score"
+	"netvigil/internal/score"
 )
 
 // Entry represents a pinned allowlist rule. Both SHA256 and Path are mandatory.
@@ -24,9 +24,18 @@ type Entry struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-// Store holds persisted allowlist entries.
+// TrustedDir represents a user-trusted development directory whose unsigned/rebuilt
+// binaries are not flagged solely for being unsigned or changing SHA-256 on rebuild.
+type TrustedDir struct {
+	Path      string    `json:"path"`
+	Reason    string    `json:"reason,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Store holds persisted allowlist entries and trusted dev folders.
 type Store struct {
-	Entries []Entry `json:"entries"`
+	Entries     []Entry      `json:"entries"`
+	TrustedDirs []TrustedDir `json:"trusted_dirs,omitempty"`
 }
 
 // FilePath returns the allowlist JSON file path inside dataDir.
@@ -40,7 +49,7 @@ func Load(dataDir string) (*Store, error) {
 	data, err := os.ReadFile(p)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return &Store{Entries: []Entry{}}, nil
+			return &Store{Entries: []Entry{}, TrustedDirs: []TrustedDir{}}, nil
 		}
 		return nil, err
 	}
@@ -50,6 +59,9 @@ func Load(dataDir string) (*Store, error) {
 	}
 	if s.Entries == nil {
 		s.Entries = []Entry{}
+	}
+	if s.TrustedDirs == nil {
+		s.TrustedDirs = []TrustedDir{}
 	}
 	return &s, nil
 }
@@ -84,7 +96,6 @@ func ValidateEntry(sha256Hex, execPath string) (string, string, error) {
 	if rawPath == "" {
 		return "", "", errors.New("path is required; filename-only allowlisting is prohibited")
 	}
-	// Reject bare filenames without directory separators.
 	if !strings.Contains(rawPath, "/") && !strings.Contains(rawPath, "\\") {
 		return "", "", errors.New("path must be a full path, not a bare filename")
 	}
@@ -92,17 +103,41 @@ func ValidateEntry(sha256Hex, execPath string) (string, string, error) {
 	return h, normPath, nil
 }
 
-// NormalizePath standardizes path separators and case for cross-platform matching.
+// NormalizePath standardizes path separators, removes redundant slashes and trailing slash,
+// and lowercases Windows drive-letter paths for case-insensitive matching.
 func NormalizePath(p string) string {
 	cleaned := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
 	for strings.Contains(cleaned, "//") {
 		cleaned = strings.ReplaceAll(cleaned, "//", "/")
 	}
-	// Lowercase Windows drive-letter paths for case-insensitive matching.
+	// Trim trailing slash except root "/" or drive root "c:/".
+	if len(cleaned) > 1 && strings.HasSuffix(cleaned, "/") && !(len(cleaned) == 3 && cleaned[1] == ':') {
+		cleaned = strings.TrimRight(cleaned, "/")
+	}
 	if len(cleaned) >= 2 && cleaned[1] == ':' {
 		cleaned = strings.ToLower(cleaned)
 	}
 	return cleaned
+}
+
+// PathInDir performs a path-boundary-safe check whether execPath is inside dirPath.
+// For example, "/repos" matches "/repos/app/bin" but NOT "/repos-evil/app".
+func PathInDir(execPath, dirPath string) bool {
+	if strings.TrimSpace(execPath) == "" || strings.TrimSpace(dirPath) == "" {
+		return false
+	}
+	ne := NormalizePath(execPath)
+	nd := NormalizePath(dirPath)
+	if nd == "" {
+		return false
+	}
+	if ne == nd {
+		return true
+	}
+	if strings.HasSuffix(nd, "/") {
+		return strings.HasPrefix(ne, nd)
+	}
+	return strings.HasPrefix(ne, nd+"/")
 }
 
 func newID() string {
@@ -147,6 +182,70 @@ func (s *Store) Remove(id string) bool {
 		}
 	}
 	return false
+}
+
+// AddTrustedDir validates and adds a trusted development directory.
+func (s *Store) AddTrustedDir(dirPath, reason string) (TrustedDir, error) {
+	rawPath := strings.TrimSpace(dirPath)
+	if rawPath == "" {
+		return TrustedDir{}, errors.New("directory path is required")
+	}
+	if !strings.Contains(rawPath, "/") && !strings.Contains(rawPath, "\\") {
+		return TrustedDir{}, errors.New("trusted directory must be a full absolute path")
+	}
+	norm := NormalizePath(rawPath)
+	if norm == "/" || (len(norm) == 3 && norm[1] == ':' && norm[2] == '/') {
+		return TrustedDir{}, errors.New("refusing to trust filesystem root directory")
+	}
+	for _, existing := range s.TrustedDirs {
+		if existing.Path == norm {
+			return existing, fmt.Errorf("trusted directory %q already exists", norm)
+		}
+	}
+	td := TrustedDir{
+		Path:      norm,
+		Reason:    strings.TrimSpace(reason),
+		CreatedAt: time.Now().UTC(),
+	}
+	s.TrustedDirs = append(s.TrustedDirs, td)
+	return td, nil
+}
+
+// RemoveTrustedDir deletes a trusted directory by path. Returns true if removed.
+func (s *Store) RemoveTrustedDir(dirPath string) bool {
+	norm := NormalizePath(dirPath)
+	for i, td := range s.TrustedDirs {
+		if td.Path == norm {
+			s.TrustedDirs = append(s.TrustedDirs[:i], s.TrustedDirs[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// IsInTrustedDir returns the matching TrustedDir if execPath resides inside any trusted folder.
+func (s *Store) IsInTrustedDir(execPath string) (TrustedDir, bool) {
+	if s == nil || len(s.TrustedDirs) == 0 {
+		return TrustedDir{}, false
+	}
+	for _, td := range s.TrustedDirs {
+		if PathInDir(execPath, td.Path) {
+			return td, true
+		}
+	}
+	return TrustedDir{}, false
+}
+
+// TrustedDirPaths returns the list of normalized trusted directory paths.
+func (s *Store) TrustedDirPaths() []string {
+	if s == nil || len(s.TrustedDirs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(s.TrustedDirs))
+	for _, td := range s.TrustedDirs {
+		out = append(out, td.Path)
+	}
+	return out
 }
 
 // Match checks whether a finding matches an allowlist entry by SHA-256 + path (+ optional signer).

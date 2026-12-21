@@ -6,14 +6,16 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
-	"netguard/internal/rules"
-	"netguard/internal/score"
+	"netvigil/internal/rules"
+	"netvigil/internal/score"
 )
 
 func collectPlatform(ctx context.Context, hasher *HashCache, skipHash bool) ([]rules.Process, []rules.Socket, []rules.Persistence, []string, error) {
@@ -46,8 +48,32 @@ func runPowerShell(ctx context.Context, timeout time.Duration, script string) ([
 
 func readWindowsProcesses(ctx context.Context, hasher *HashCache, skipHash bool) ([]rules.Process, []string) {
 	var warnings []string
-	script := `@(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine) | ConvertTo-Json -Compress`
-	out, err := runPowerShell(ctx, 25*time.Second, script)
+	// Batched PowerShell: processes + owner via GetOwner() + Win32_Service PID map in one invocation.
+	script := `$svcMap = @{}
+Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -gt 0 } | ForEach-Object {
+  $pidKey = [int]$_.ProcessId
+  if ($svcMap.ContainsKey($pidKey)) { $svcMap[$pidKey] = $svcMap[$pidKey] + ',' + $_.Name } else { $svcMap[$pidKey] = $_.Name }
+}
+@(Get-CimInstance Win32_Process | ForEach-Object {
+  $owner = ''
+  try {
+    $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction Stop
+    if ($o.User) { $owner = if ($o.Domain) { "$($o.Domain)\$($o.User)" } else { $o.User } }
+  } catch {}
+  $created = if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') } else { '' }
+  [PSCustomObject]@{
+    ProcessId = $_.ProcessId
+    ParentProcessId = $_.ParentProcessId
+    Name = $_.Name
+    ExecutablePath = $_.ExecutablePath
+    CommandLine = $_.CommandLine
+    User = $owner
+    ServiceName = if ($svcMap.ContainsKey([int]$_.ProcessId)) { $svcMap[[int]$_.ProcessId] } else { '' }
+    CreationDate = $created
+  }
+}) | ConvertTo-Json -Compress`
+
+	out, err := runPowerShell(ctx, 35*time.Second, script)
 	if err != nil {
 		warnings = append(warnings, "PowerShell process enumeration failed; falling back to tasklist: "+err.Error())
 		return readWindowsProcessesFallback(ctx), warnings
@@ -59,30 +85,84 @@ func readWindowsProcesses(ctx context.Context, hasher *HashCache, skipHash bool)
 		Name            string `json:"Name"`
 		ExecutablePath  string `json:"ExecutablePath"`
 		CommandLine     string `json:"CommandLine"`
+		User            string `json:"User"`
+		ServiceName     string `json:"ServiceName"`
+		CreationDate    string `json:"CreationDate"`
 	}
-	var raw []psProc
-	if err := unmarshalPSArray(out, &raw); err != nil {
+	var rawProcs []psProc
+	if err := unmarshalPSArray(out, &rawProcs); err != nil {
 		warnings = append(warnings, "Failed to parse PowerShell process JSON: "+err.Error())
 		return readWindowsProcessesFallback(ctx), warnings
 	}
 
-	procs := make([]rules.Process, 0, len(raw))
-	for _, rp := range raw {
+	now := time.Now().UTC()
+	motwCache := make(map[string]*score.MOTWInfo)
+	procs := make([]rules.Process, 0, len(rawProcs))
+	for _, rp := range rawProcs {
 		sha := ""
-		if !skipHash && rp.ExecutablePath != "" {
-			sha = hasher.SHA256(rp.ExecutablePath)
+		var fileSize int64
+		fileMTime := ""
+		var motw *score.MOTWInfo
+
+		if rp.ExecutablePath != "" {
+			if !skipHash {
+				sha = hasher.SHA256(rp.ExecutablePath)
+			}
+			if fi, err := os.Stat(rp.ExecutablePath); err == nil && !fi.IsDir() {
+				fileSize = fi.Size()
+				fileMTime = fi.ModTime().UTC().Format(time.RFC3339)
+			}
+			if cached, ok := motwCache[rp.ExecutablePath]; ok {
+				motw = cached
+			} else {
+				motw = ReadMOTW(rp.ExecutablePath)
+				motwCache[rp.ExecutablePath] = motw
+			}
 		}
+
+		uptimeStr := ""
+		if rp.CreationDate != "" {
+			if st, err := time.Parse(time.RFC3339Nano, rp.CreationDate); err == nil {
+				if d := now.Sub(st); d >= 0 {
+					uptimeStr = formatShortDurationWin(d)
+				}
+			}
+		}
+
 		procs = append(procs, rules.Process{
 			PID:            rp.ProcessId,
 			PPID:           rp.ParentProcessId,
 			Name:           rp.Name,
 			ExePath:        rp.ExecutablePath,
 			CmdLine:        rp.CommandLine,
+			User:           rp.User,
+			ServiceName:    rp.ServiceName,
+			StartTime:      rp.CreationDate,
+			Uptime:         uptimeStr,
+			FileMTime:      fileMTime,
+			FileSize:       fileSize,
 			SHA256:         sha,
 			InStandardPath: score.IsStandardSystemPath(rp.ExecutablePath),
+			MOTW:           motw,
 		})
 	}
 	return procs, warnings
+}
+
+func formatShortDurationWin(d time.Duration) string {
+	d = d.Round(time.Second)
+	if d < time.Minute {
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%dm%ds", int(d.Minutes()), int(d.Seconds())%60)
+	}
+	h := int(d.Hours())
+	m := int(d.Minutes()) % 60
+	if h >= 24 {
+		return fmt.Sprintf("%dd%dh", h/24, h%24)
+	}
+	return fmt.Sprintf("%dh%dm", h, m)
 }
 
 func readWindowsProcessesFallback(ctx context.Context) []rules.Process {
@@ -128,10 +208,9 @@ func enrichWindowsSignatures(ctx context.Context, procs []rules.Process) {
 	if err != nil {
 		return
 	}
-	// Pass paths via stdin to avoid command-line length limits.
 	tctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
-	script := `$paths = [Console]::In.ReadToEnd() | ConvertFrom-Json; @(foreach ($p in $paths) { try { $s = Get-AuthenticodeSignature -LiteralPath $p -ErrorAction Stop; [PSCustomObject]@{ Path = $p; Status = [string]$s.Status; Signer = if ($s.SignerCertificate) { $s.SignerCertificate.Subject } else { '' } } } catch { [PSCustomObject]@{ Path = $p; Status = 'Error'; Signer = '' } } }) | ConvertTo-Json -Compress`
+	script := `$paths = [Console]::In.ReadToEnd() | ConvertFrom-Json; @(foreach ($p in $paths) { try { $s = Get-AuthenticodeSignature -LiteralPath $p -ErrorAction Stop; [PSCustomObject]@{ Path = $p; Status = [string]$s.Status; Signer = if ($s.SignerCertificate) { $s.SignerCertificate.Subject } else { '' }; Issuer = if ($s.SignerCertificate) { $s.SignerCertificate.Issuer } else { '' } } } catch { [PSCustomObject]@{ Path = $p; Status = 'Error'; Signer = ''; Issuer = '' } } }) | ConvertTo-Json -Compress`
 	cmd := exec.CommandContext(tctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
 	cmd.Stdin = strings.NewReader(string(pathsJSON))
 	out, err := cmd.Output()
@@ -143,6 +222,7 @@ func enrichWindowsSignatures(ctx context.Context, procs []rules.Process) {
 		Path   string `json:"Path"`
 		Status string `json:"Status"`
 		Signer string `json:"Signer"`
+		Issuer string `json:"Issuer"`
 	}
 	var rows []sigRow
 	if err := unmarshalPSArray(out, &rows); err != nil {
@@ -156,6 +236,7 @@ func enrichWindowsSignatures(ctx context.Context, procs []rules.Process) {
 		if r, ok := byPath[strings.ToLower(procs[i].ExePath)]; ok {
 			procs[i].Signed = strings.EqualFold(r.Status, "Valid")
 			procs[i].Signer = r.Signer
+			procs[i].Issuer = r.Issuer
 		}
 	}
 }
@@ -263,10 +344,10 @@ func readWindowsPersistence(ctx context.Context, hasher *HashCache, skipHash boo
 	var warnings []string
 	script := `$items = New-Object System.Collections.Generic.List[object]
 $regPaths = @(
-  'HKLM:SoftwareMicrosoftWindowsCurrentVersionRun',
-  'HKLM:SoftwareMicrosoftWindowsCurrentVersionRunOnce',
-  'HKCU:SoftwareMicrosoftWindowsCurrentVersionRun',
-  'HKCU:SoftwareMicrosoftWindowsCurrentVersionRunOnce'
+  'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run',
+  'HKLM:\Software\Microsoft\Windows\CurrentVersion\RunOnce',
+  'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run',
+  'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
 )
 foreach ($rp in $regPaths) {
   if (Test-Path $rp) {
@@ -287,11 +368,12 @@ foreach ($sd in $startupDirs) {
     }
   }
 }
-Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskPath -notlike 'Microsoft*' -and $_.State -ne 'Disabled' } | ForEach-Object {
+Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskPath -notlike '\Microsoft\*' -and $_.State -ne 'Disabled' } | ForEach-Object {
   $act = ($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)".Trim() }) -join '; '
-  $items.Add([PSCustomObject]@{ Kind='scheduled-task'; Name=$_.TaskName; Source=$_.TaskPath; Command=$act })
+  $auth = if ($_.Author) { " (author: $($_.Author))" } else { '' }
+  $items.Add([PSCustomObject]@{ Kind='scheduled-task'; Name=$_.TaskName + $auth; Source=$_.TaskPath; Command=$act })
 }
-Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $_.StartMode -eq 'Auto' -and $_.PathName -and $_.PathName -notlike '*WindowsSystem32*' } | ForEach-Object {
+Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $_.StartMode -eq 'Auto' -and $_.PathName -and $_.PathName -notlike '*\Windows\System32\*' } | ForEach-Object {
   $items.Add([PSCustomObject]@{ Kind='service'; Name=$_.Name; Source='Win32_Service'; Command=$_.PathName })
 }
 @($items) | ConvertTo-Json -Compress`
@@ -347,7 +429,6 @@ func extractWinExe(cmd string) string {
 	return fields[0]
 }
 
-// unmarshalPSArray handles PowerShell ConvertTo-Json returning either a JSON object or array.
 func unmarshalPSArray[T any](data []byte, dst *[]T) error {
 	trimmed := strings.TrimSpace(string(data))
 	if trimmed == "" || trimmed == "null" {

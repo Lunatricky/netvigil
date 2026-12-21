@@ -6,7 +6,7 @@ import (
 	"context"
 	"runtime"
 
-	"netguard/internal/rules"
+	"netvigil/internal/rules"
 )
 
 func collectPlatform(ctx context.Context, hasher *HashCache, skipHash bool) ([]rules.Process, []rules.Socket, []rules.Persistence, []string, error) {

@@ -1,29 +1,43 @@
 package rules
 
 import (
+	"context"
 	"fmt"
+	"net"
 	"net/netip"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
+	"time"
 
-	"netguard/internal/intel"
-	"netguard/internal/score"
+	"netvigil/internal/allowlist"
+	"netvigil/internal/intel"
+	"netvigil/internal/score"
 )
 
-// Process represents a running process evaluated by detection rules.
+// Process represents a running process evaluated by detection rules, with provenance metadata.
 type Process struct {
-	PID            int    `json:"pid"`
-	PPID           int    `json:"ppid"`
-	Name           string `json:"name"`
-	ExePath        string `json:"exe_path"`
-	CmdLine        string `json:"cmdline"`
-	User           string `json:"user,omitempty"`
-	SHA256         string `json:"sha256,omitempty"`
-	Signed         bool   `json:"signed"`
-	Signer         string `json:"signer,omitempty"`
-	PackageOwner   string `json:"package_owner,omitempty"`
-	InStandardPath bool   `json:"in_standard_path"`
+	PID            int             `json:"pid"`
+	PPID           int             `json:"ppid"`
+	Name           string          `json:"name"`
+	ExePath        string          `json:"exe_path"`
+	CmdLine        string          `json:"cmdline"`
+	User           string          `json:"user,omitempty"`
+	ServiceName    string          `json:"service_name,omitempty"`
+	StartTime      string          `json:"start_time,omitempty"`
+	Uptime         string          `json:"uptime,omitempty"`
+	FileMTime      string          `json:"file_mtime,omitempty"`
+	FileCTime      string          `json:"file_ctime,omitempty"`
+	FileSize       int64           `json:"file_size,omitempty"`
+	CWD            string          `json:"cwd,omitempty"`
+	SHA256         string          `json:"sha256,omitempty"`
+	Signed         bool            `json:"signed"`
+	Signer         string          `json:"signer,omitempty"`
+	Issuer         string          `json:"issuer,omitempty"`
+	PackageOwner   string          `json:"package_owner,omitempty"`
+	InStandardPath bool            `json:"in_standard_path"`
+	MOTW           *score.MOTWInfo `json:"motw,omitempty"`
 }
 
 // Socket represents a local TCP or UDP socket mapped to a PID.
@@ -34,8 +48,10 @@ type Socket struct {
 	RemoteIP    string `json:"remote_ip,omitempty"`
 	RemotePort  int    `json:"remote_port,omitempty"`
 	State       string `json:"state"`
+	BindScope   string `json:"bind_scope,omitempty"`
 	PID         int    `json:"pid"`
 	ProcessName string `json:"process_name,omitempty"`
+	User        string `json:"user,omitempty"`
 }
 
 // Persistence represents a startup/autostart/scheduled persistence entry.
@@ -46,6 +62,12 @@ type Persistence struct {
 	Command string `json:"command"`
 	ExePath string `json:"exe_path,omitempty"`
 	SHA256  string `json:"sha256,omitempty"`
+}
+
+// EvalOptions controls optional context-aware evaluation features.
+type EvalOptions struct {
+	TrustedDirs []string
+	ResolveDNS  bool
 }
 
 // RiskyPortInfo describes a well-known risky exposed service port.
@@ -76,9 +98,7 @@ var RiskyPorts = map[int]RiskyPortInfo{
 	27017: {Name: "MongoDB", Weight: 50, Reason: "MongoDB database port exposed"},
 }
 
-// systemBinaryPaths lists expected directory prefixes for sensitive OS binary names.
 var systemBinaryPaths = map[string][]string{
-	// Windows system binaries
 	"svchost.exe":   {"c:/windows/system32/", "c:/windows/syswow64/"},
 	"lsass.exe":     {"c:/windows/system32/"},
 	"csrss.exe":     {"c:/windows/system32/"},
@@ -89,13 +109,12 @@ var systemBinaryPaths = map[string][]string{
 	"explorer.exe":  {"c:/windows/"},
 	"spoolsv.exe":   {"c:/windows/system32/"},
 	"taskhostw.exe": {"c:/windows/system32/"},
-	// Linux system binaries
-	"sshd":     {"/usr/sbin/", "/sbin/", "/usr/bin/"},
-	"systemd":  {"/usr/lib/systemd/", "/lib/systemd/", "/usr/bin/", "/bin/", "/sbin/"},
-	"cron":     {"/usr/sbin/", "/sbin/", "/usr/bin/"},
-	"crond":    {"/usr/sbin/", "/sbin/", "/usr/bin/"},
-	"rsyslogd": {"/usr/sbin/", "/sbin/"},
-	"udevd":    {"/usr/lib/systemd/", "/lib/systemd/", "/sbin/", "/usr/sbin/"},
+	"sshd":          {"/usr/sbin/", "/sbin/", "/usr/bin/"},
+	"systemd":       {"/usr/lib/systemd/", "/lib/systemd/", "/usr/bin/", "/bin/", "/sbin/"},
+	"cron":          {"/usr/sbin/", "/sbin/", "/usr/bin/"},
+	"crond":         {"/usr/sbin/", "/sbin/", "/usr/bin/"},
+	"rsyslogd":      {"/usr/sbin/", "/sbin/"},
+	"udevd":         {"/usr/lib/systemd/", "/lib/systemd/", "/sbin/", "/usr/sbin/"},
 }
 
 type cmdPattern struct {
@@ -208,7 +227,6 @@ func IsMasqueradingSystemBinary(name, exePath string) (bool, []string) {
 		return false, nil
 	}
 	norm := strings.ToLower(filepath.ToSlash(strings.ReplaceAll(exePath, "\\", "/")))
-	// Handle Linux deleted/memfd paths or standard prefixes
 	for _, pref := range allowed {
 		if strings.HasPrefix(norm, pref) {
 			return false, nil
@@ -251,12 +269,25 @@ func IsUnusualParentChild(parentName, childName string) (bool, string) {
 	return false, ""
 }
 
-// EvaluateLocal evaluates processes, sockets, and persistence items against threat intel and heuristics.
+// EvaluateLocal evaluates processes, sockets, and persistence items with default options.
 func EvaluateLocal(procs []Process, sockets []Socket, persistence []Persistence, db *intel.Database) []score.Finding {
+	return EvaluateLocalWithOptions(procs, sockets, persistence, db, EvalOptions{})
+}
+
+// EvaluateLocalWithOptions evaluates local state with trusted dev folder support and optional reverse DNS.
+func EvaluateLocalWithOptions(procs []Process, sockets []Socket, persistence []Persistence, db *intel.Database, opts EvalOptions) []score.Finding {
 	var findings []score.Finding
 	procByPID := make(map[int]Process, len(procs))
 	for _, p := range procs {
 		procByPID[p.PID] = p
+	}
+
+	lookupAnc := func(pid int) (int, string, string, string, bool) {
+		p, ok := procByPID[pid]
+		if !ok {
+			return 0, "", "", "", false
+		}
+		return p.PPID, p.Name, p.ExePath, truncate(p.CmdLine, 160), true
 	}
 
 	// Group sockets by PID for correlation.
@@ -271,6 +302,132 @@ func EvaluateLocal(procs []Process, sockets []Socket, persistence []Persistence,
 		}
 	}
 
+	dnsCache := make(map[string]string)
+	resolveIP := func(ip string) string {
+		if !opts.ResolveDNS || ip == "" || IsLoopbackOrLocal(ip) {
+			return ""
+		}
+		if name, ok := dnsCache[ip]; ok {
+			return name
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+		defer cancel()
+		names, err := net.DefaultResolver.LookupAddr(ctx, ip)
+		res := ""
+		if err == nil && len(names) > 0 {
+			res = strings.TrimSuffix(names[0], ".")
+		}
+		dnsCache[ip] = res
+		return res
+	}
+
+	matchTrustedDir := func(exePath string) (string, bool) {
+		for _, td := range opts.TrustedDirs {
+			if allowlist.PathInDir(exePath, td) {
+				return td, true
+			}
+		}
+		return "", false
+	}
+
+	linkPersistence := func(p Process) []string {
+		var triggers []string
+		normExe := allowlist.NormalizePath(p.ExePath)
+		lowerName := strings.ToLower(strings.TrimSpace(p.Name))
+		for _, item := range persistence {
+			matched := false
+			if p.SHA256 != "" && item.SHA256 != "" && strings.EqualFold(p.SHA256, item.SHA256) {
+				matched = true
+			} else if normExe != "" && item.ExePath != "" && allowlist.NormalizePath(item.ExePath) == normExe {
+				matched = true
+			} else if normExe != "" && strings.Contains(allowlist.NormalizePath(item.Command), normExe) {
+				matched = true
+			} else if lowerName != "" && p.ServiceName != "" && strings.EqualFold(item.Name, p.ServiceName) {
+				matched = true
+			}
+			if matched {
+				triggers = append(triggers, fmt.Sprintf("%s: %s (%s)", item.Kind, item.Name, item.Source))
+			}
+		}
+		return triggers
+	}
+
+	buildProcProvenance := func(p Process, triggers []string, intelFeed, intelInd, trustedDir string) *score.Provenance {
+		anc := score.BuildAncestry(p.PID, lookupAnc)
+		launchCtx := score.ClassifyLaunchContext(anc, len(triggers) > 0, p.ServiceName)
+
+		bindScope := ""
+		for _, l := range listenByPID[p.PID] {
+			sc := score.ClassifyBindScope(l.LocalIP)
+			if sc == "lan-exposed" {
+				bindScope = "lan-exposed"
+				break
+			}
+			if bindScope == "" {
+				bindScope = sc
+			}
+		}
+
+		var peers []string
+		seenPeer := make(map[string]bool)
+		firstRDNS := ""
+		for _, s := range outboundByPID[p.PID] {
+			peerKey := fmt.Sprintf("%s:%d", s.RemoteIP, s.RemotePort)
+			if seenPeer[peerKey] {
+				continue
+			}
+			seenPeer[peerKey] = true
+			rdns := resolveIP(s.RemoteIP)
+			if firstRDNS == "" && rdns != "" {
+				firstRDNS = rdns
+			}
+			if rdns != "" {
+				peers = append(peers, fmt.Sprintf("%s (%s)", peerKey, rdns))
+			} else {
+				peers = append(peers, peerKey)
+			}
+			if len(peers) >= 12 {
+				break
+			}
+		}
+
+		pkgOrSigner := p.Signer
+		if pkgOrSigner == "" && p.PackageOwner != "" {
+			pkgOrSigner = "pkg:" + p.PackageOwner
+		}
+
+		originLoc := score.OriginLocationHint(p.ExePath)
+		if trustedDir != "" {
+			originLoc = "Trusted Dev Folder"
+		}
+
+		return &score.Provenance{
+			User:                p.User,
+			Service:             p.ServiceName,
+			StartTime:           p.StartTime,
+			Uptime:              p.Uptime,
+			FileMTime:           p.FileMTime,
+			FileCTime:           p.FileCTime,
+			FileSize:            p.FileSize,
+			CWD:                 p.CWD,
+			BindScope:           bindScope,
+			RemotePeers:         peers,
+			Ancestry:            anc,
+			LaunchContext:       launchCtx,
+			MOTW:                p.MOTW,
+			PersistenceTriggers: triggers,
+			OriginLocation:      originLoc,
+			PackageOrSigner:     pkgOrSigner,
+			Issuer:              p.Issuer,
+			IntelFeed:           intelFeed,
+			IntelIndicator:      intelInd,
+			ReverseDNS:          firstRDNS,
+			InTrustedDevDir:     trustedDir != "",
+			TrustedDevDir:       trustedDir,
+			RemediationCmds:     buildProcessRemediationCmds(p, outboundByPID[p.PID]),
+		}
+	}
+
 	findingSeq := 0
 	nextID := func(prefix string) string {
 		findingSeq++
@@ -281,10 +438,19 @@ func EvaluateLocal(procs []Process, sockets []Socket, persistence []Persistence,
 	for _, p := range procs {
 		var sigs []score.Signal
 		hasThreat := false
+		intelFeed := ""
+		intelInd := ""
 
-		// Known-bad SHA-256 hash
+		trustedDir, inTrustedDir := matchTrustedDir(p.ExePath)
+		triggers := linkPersistence(p)
+		anc := score.BuildAncestry(p.PID, lookupAnc)
+		launchCtx := score.ClassifyLaunchContext(anc, len(triggers) > 0, p.ServiceName)
+
+		// Known-bad SHA-256 hash (ALWAYS alerts, even in trusted dev dir)
 		if matched, feed := db.MatchHash(p.SHA256); matched {
 			hasThreat = true
+			intelFeed = feed
+			intelInd = p.SHA256
 			sigs = append(sigs, score.Signal{
 				Code:   "known_bad_hash",
 				Weight: 95,
@@ -292,10 +458,12 @@ func EvaluateLocal(procs []Process, sockets []Socket, persistence []Persistence,
 			})
 		}
 
-		// Outbound connections to known-bad IP/CIDR
+		// Outbound connections to known-bad IP/CIDR (ALWAYS alerts, even in trusted dev dir)
 		for _, sock := range outboundByPID[p.PID] {
 			if matched, feed, indicator := db.MatchIP(sock.RemoteIP); matched {
 				hasThreat = true
+				intelFeed = feed
+				intelInd = indicator
 				sigs = append(sigs, score.Signal{
 					Code:   "known_bad_ip",
 					Weight: 85,
@@ -332,34 +500,66 @@ func EvaluateLocal(procs []Process, sockets []Socket, persistence []Persistence,
 			}
 		}
 
-		// Risky execution directory
+		// Risky execution directory & MOTW / user-launched context-aware scoring
 		riskyDir := score.IsRiskyExecPath(p.ExePath)
-		if riskyDir {
-			sigs = append(sigs, score.Signal{
-				Code:   "risky_exec_dir",
-				Weight: 35,
-				Reason: fmt.Sprintf("Executable running from temporary/user-writable location (%s)", p.ExePath),
-			})
-			if !p.Signed && p.PackageOwner == "" {
-				sigs = append(sigs, score.Signal{
-					Code:   "unsigned_in_risky_dir",
-					Weight: 20,
-					Reason: "Binary is unsigned and not owned by an OS package",
-				})
+		hasInternetMOTW := p.MOTW != nil && p.MOTW.ZoneID >= 3
+		unsigned := !p.Signed && p.PackageOwner == ""
+		hasLANListener := false
+		for _, l := range listenByPID[p.PID] {
+			if score.ClassifyBindScope(l.LocalIP) == "lan-exposed" {
+				hasLANListener = true
+				break
 			}
-			if len(outboundByPID[p.PID]) > 0 {
+		}
+
+		// Skip standalone unsigned/risky-dir noise for binaries inside a Trusted Dev Folder
+		// (as long as there is no threat-intel/heuristic hit and no unexpected LAN exposure).
+		if !inTrustedDir {
+			if riskyDir {
 				sigs = append(sigs, score.Signal{
-					Code:   "risky_dir_network",
-					Weight: 20,
-					Reason: fmt.Sprintf("Process in risky directory has %d active external connection(s)", len(outboundByPID[p.PID])),
+					Code:   "risky_exec_dir",
+					Weight: 35,
+					Reason: fmt.Sprintf("Executable running from temporary/user-writable location (%s)", p.ExePath),
 				})
-			}
-			if len(listenByPID[p.PID]) > 0 {
+				if unsigned {
+					sigs = append(sigs, score.Signal{
+						Code:   "unsigned_in_risky_dir",
+						Weight: 20,
+						Reason: "Binary is unsigned and not owned by an OS package",
+					})
+				}
+				if len(outboundByPID[p.PID]) > 0 {
+					sigs = append(sigs, score.Signal{
+						Code:   "risky_dir_network",
+						Weight: 20,
+						Reason: fmt.Sprintf("Process in risky directory has %d active external connection(s)", len(outboundByPID[p.PID])),
+					})
+				}
+				if len(listenByPID[p.PID]) > 0 {
+					sigs = append(sigs, score.Signal{
+						Code:   "risky_dir_listener",
+						Weight: 15,
+						Reason: fmt.Sprintf("Process in risky directory is listening on %d port(s)", len(listenByPID[p.PID])),
+					})
+				}
+			} else if hasInternetMOTW && unsigned {
+				// Downloaded from internet (Mark of the Web) and unsigned
+				reason := fmt.Sprintf("Downloaded from Internet (Zone %d: %s)", p.MOTW.ZoneID, p.MOTW.ZoneName)
+				if p.MOTW.HostURL != "" {
+					reason += " via " + p.MOTW.HostURL
+				}
 				sigs = append(sigs, score.Signal{
-					Code:   "risky_dir_listener",
-					Weight: 15,
-					Reason: fmt.Sprintf("Process in risky directory is listening on %d port(s)", len(listenByPID[p.PID])),
+					Code:   "motw_internet_unsigned",
+					Weight: 35,
+					Reason: reason,
 				})
+				if len(outboundByPID[p.PID]) > 0 || hasLANListener {
+					sigs = append(sigs, score.Signal{
+						Code:   "motw_network_active",
+						Weight: 15,
+						Reason: "Downloaded unsigned binary has active network connections or LAN listener",
+					})
+				}
 			}
 		}
 
@@ -367,8 +567,30 @@ func EvaluateLocal(procs []Process, sockets []Socket, persistence []Persistence,
 			continue
 		}
 
-		// False-positive reduction: trust downgrading (only when NOT a direct threat-intel match).
+		// Context-aware false-positive reduction (only when NOT a direct threat-intel/heuristic hit).
+		title := fmt.Sprintf("Suspicious process: %s (PID %d)", p.Name, p.PID)
 		if !hasThreat {
+			if launchCtx == "interactive" && !hasLANListener {
+				sigs = append(sigs, score.Signal{
+					Code:   "interactive_user_launch",
+					Weight: -25,
+					Reason: fmt.Sprintf("Launched interactively by user (%s); verify and pin SHA-256 if expected", score.FormatAncestry(anc)),
+				})
+				title = fmt.Sprintf("Unverified user-launched app: %s (PID %d)", p.Name, p.PID)
+			} else if launchCtx == "suspicious-launcher" {
+				sigs = append(sigs, score.Signal{
+					Code:   "suspicious_launcher_parent",
+					Weight: 20,
+					Reason: fmt.Sprintf("Spawned via script/LOLBin launcher (%s)", score.FormatAncestry(anc)),
+				})
+			} else if launchCtx == "persistence" {
+				sigs = append(sigs, score.Signal{
+					Code:   "persistence_spawned",
+					Weight: 15,
+					Reason: fmt.Sprintf("Linked to persistence entry: %s", strings.Join(triggers, "; ")),
+				})
+			}
+
 			if p.Signed && score.IsTrustedVendor(p.Signer) {
 				sigs = append(sigs, score.Signal{
 					Code:   "trusted_vendor_signed",
@@ -393,15 +615,18 @@ func EvaluateLocal(procs []Process, sockets []Socket, persistence []Persistence,
 		}
 
 		pts, sev, reasons := score.Evaluate(sigs)
+		prov := buildProcProvenance(p, triggers, intelFeed, intelInd, trustedDir)
+
 		findings = append(findings, score.Finding{
-			ID:       nextID("proc"),
-			Category: "process",
-			Severity: sev,
-			Score:    pts,
-			Title:    fmt.Sprintf("Suspicious process: %s (PID %d)", p.Name, p.PID),
-			Summary:  fmt.Sprintf("%s running from %s", p.Name, nonEmpty(p.ExePath, "<unknown path>")),
-			Reasons:  reasons,
-			Signals:  sigs,
+			ID:         nextID("proc"),
+			Category:   "process",
+			Severity:   sev,
+			Score:      pts,
+			Title:      title,
+			Summary:    fmt.Sprintf("%s running from %s", p.Name, nonEmpty(p.ExePath, "<unknown path>")),
+			Reasons:    reasons,
+			Signals:    sigs,
+			Provenance: prov,
 			Target: score.Target{
 				PID:         p.PID,
 				ProcessName: p.Name,
@@ -409,11 +634,12 @@ func EvaluateLocal(procs []Process, sockets []Socket, persistence []Persistence,
 				CmdLine:     truncate(p.CmdLine, 240),
 				SHA256:      p.SHA256,
 				Signer:      p.Signer,
+				Service:     p.ServiceName,
 			},
 		})
 	}
 
-	// 2. Evaluate risky non-loopback listening sockets.
+	// 2. Evaluate risky non-loopback listening sockets (ALWAYS alerts even for trusted dev folders).
 	seenListeners := make(map[string]bool)
 	for _, s := range sockets {
 		st := strings.ToUpper(s.State)
@@ -434,6 +660,15 @@ func EvaluateLocal(procs []Process, sockets []Socket, persistence []Persistence,
 		seenListeners[key] = true
 
 		proc := procByPID[s.PID]
+		trustedDir, _ := matchTrustedDir(proc.ExePath)
+		triggers := linkPersistence(proc)
+		prov := buildProcProvenance(proc, triggers, "", "", trustedDir)
+		prov.BindScope = score.ClassifyBindScope(s.LocalIP)
+		if prov.User == "" {
+			prov.User = s.User
+		}
+		prov.RemediationCmds = append(prov.RemediationCmds, buildPortBlockCmd(s.LocalPort, s.Protocol))
+
 		sigs := []score.Signal{
 			{
 				Code:   "risky_exposed_port",
@@ -443,7 +678,7 @@ func EvaluateLocal(procs []Process, sockets []Socket, persistence []Persistence,
 			{
 				Code:   "non_loopback_bind",
 				Weight: 10,
-				Reason: fmt.Sprintf("Listening on non-loopback address %s", s.LocalIP),
+				Reason: fmt.Sprintf("Listening on LAN-exposed address %s", s.LocalIP),
 			},
 		}
 		if proc.Signed && score.IsTrustedVendor(proc.Signer) && rp.Weight < 55 {
@@ -456,14 +691,15 @@ func EvaluateLocal(procs []Process, sockets []Socket, persistence []Persistence,
 
 		pts, sev, reasons := score.Evaluate(sigs)
 		findings = append(findings, score.Finding{
-			ID:       nextID("port"),
-			Category: "network",
-			Severity: sev,
-			Score:    pts,
-			Title:    fmt.Sprintf("Exposed %s port %d/%s", rp.Name, s.LocalPort, s.Protocol),
-			Summary:  fmt.Sprintf("%s bound to %s:%d (PID %d %s)", rp.Name, s.LocalIP, s.LocalPort, s.PID, nonEmpty(proc.Name, s.ProcessName)),
-			Reasons:  reasons,
-			Signals:  sigs,
+			ID:         nextID("port"),
+			Category:   "network",
+			Severity:   sev,
+			Score:      pts,
+			Title:      fmt.Sprintf("Exposed %s port %d/%s", rp.Name, s.LocalPort, s.Protocol),
+			Summary:    fmt.Sprintf("%s bound to %s:%d (PID %d %s)", rp.Name, s.LocalIP, s.LocalPort, s.PID, nonEmpty(proc.Name, s.ProcessName)),
+			Reasons:    reasons,
+			Signals:    sigs,
+			Provenance: prov,
 			Target: score.Target{
 				IP:          s.LocalIP,
 				Port:        s.LocalPort,
@@ -473,12 +709,12 @@ func EvaluateLocal(procs []Process, sockets []Socket, persistence []Persistence,
 				Path:        proc.ExePath,
 				SHA256:      proc.SHA256,
 				Signer:      proc.Signer,
-				Service:     rp.Name,
+				Service:     nonEmpty(proc.ServiceName, rp.Name),
 			},
 		})
 	}
 
-	// 3. Evaluate outbound sockets whose PID wasn't in procs (e.g. insufficient privileges) against threat intel.
+	// 3. Evaluate outbound sockets whose PID wasn't in procs against threat intel.
 	for _, s := range sockets {
 		if s.RemoteIP == "" || IsLoopbackOrLocal(s.RemoteIP) {
 			continue
@@ -487,6 +723,7 @@ func EvaluateLocal(procs []Process, sockets []Socket, persistence []Persistence,
 			continue
 		}
 		if matched, feed, indicator := db.MatchIP(s.RemoteIP); matched {
+			rdns := resolveIP(s.RemoteIP)
 			sigs := []score.Signal{
 				{
 					Code:   "known_bad_ip",
@@ -504,6 +741,14 @@ func EvaluateLocal(procs []Process, sockets []Socket, persistence []Persistence,
 				Summary:  fmt.Sprintf("%s connection to %s:%d (PID %d)", strings.ToUpper(s.Protocol), s.RemoteIP, s.RemotePort, s.PID),
 				Reasons:  reasons,
 				Signals:  sigs,
+				Provenance: &score.Provenance{
+					User:            s.User,
+					IntelFeed:       feed,
+					IntelIndicator:  indicator,
+					ReverseDNS:      rdns,
+					RemotePeers:     []string{fmt.Sprintf("%s:%d", s.RemoteIP, s.RemotePort)},
+					RemediationCmds: []string{buildIPBlockCmd(s.RemoteIP)},
+				},
 				Target: score.Target{
 					IP:          s.RemoteIP,
 					Port:        s.RemotePort,
@@ -515,10 +760,12 @@ func EvaluateLocal(procs []Process, sockets []Socket, persistence []Persistence,
 		}
 	}
 
-	// 4. Evaluate persistence entries.
+	// 4. Evaluate persistence entries (ALWAYS alerts even for trusted dev folders).
 	for _, item := range persistence {
 		var sigs []score.Signal
+		intelFeed := ""
 		if matched, feed := db.MatchHash(item.SHA256); matched {
+			intelFeed = feed
 			sigs = append(sigs, score.Signal{
 				Code:   "known_bad_hash",
 				Weight: 95,
@@ -548,6 +795,12 @@ func EvaluateLocal(procs []Process, sockets []Socket, persistence []Persistence,
 			Summary:  fmt.Sprintf("%s (%s)", item.Source, truncate(item.Command, 160)),
 			Reasons:  reasons,
 			Signals:  sigs,
+			Provenance: &score.Provenance{
+				LaunchContext:       "persistence",
+				PersistenceTriggers: []string{fmt.Sprintf("%s: %s (%s)", item.Kind, item.Name, item.Source)},
+				OriginLocation:      score.OriginLocationHint(nonEmpty(item.ExePath, item.Source)),
+				IntelFeed:           intelFeed,
+			},
 			Target: score.Target{
 				Path:    nonEmpty(item.ExePath, item.Source),
 				CmdLine: truncate(item.Command, 240),
@@ -560,8 +813,8 @@ func EvaluateLocal(procs []Process, sockets []Socket, persistence []Persistence,
 	return findings
 }
 
-// EvaluateLANPort evaluates an open TCP port discovered on a LAN host.
-func EvaluateLANPort(host, ip string, port int, service, banner string) *score.Finding {
+// EvaluateLANPort evaluates an open TCP port discovered on a LAN host with full network provenance.
+func EvaluateLANPort(host, ip, mac, vendor string, port int, service, banner string) *score.Finding {
 	rp, risky := RiskyPorts[port]
 	if !risky {
 		return nil
@@ -591,6 +844,14 @@ func EvaluateLANPort(host, ip string, port int, service, banner string) *score.F
 		Summary:  fmt.Sprintf("Host %s exposes %s (TCP/%d)", nonEmpty(host, ip), svc, port),
 		Reasons:  reasons,
 		Signals:  sigs,
+		Provenance: &score.Provenance{
+			BindScope:       "lan-exposed",
+			ReverseDNS:      host,
+			MAC:             mac,
+			OUIVendor:       vendor,
+			Banner:          banner,
+			RemediationCmds: []string{buildIPBlockCmd(ip)},
+		},
 		Target: score.Target{
 			Host:     host,
 			IP:       ip,
@@ -633,6 +894,10 @@ func EvaluateUPnPMapping(gateway, protocol string, extPort int, intClient string
 		Summary:  fmt.Sprintf("Gateway %s exposes %s:%d via UPnP (%s)", gateway, intClient, intPort, nonEmpty(desc, "unnamed")),
 		Reasons:  reasons,
 		Signals:  sigs,
+		Provenance: &score.Provenance{
+			BindScope: "wan-exposed",
+			Banner:    desc,
+		},
 		Target: score.Target{
 			Host:     gateway,
 			IP:       intClient,
@@ -641,6 +906,45 @@ func EvaluateUPnPMapping(gateway, protocol string, extPort int, intClient string
 			Service:  desc,
 		},
 	}
+}
+
+func buildProcessRemediationCmds(p Process, outbound []Socket) []string {
+	var cmds []string
+	if runtime.GOOS == "windows" {
+		if p.PID > 0 {
+			cmds = append(cmds, fmt.Sprintf("Stop-Process -Id %d -Force", p.PID))
+		}
+		if p.ExePath != "" {
+			cmds = append(cmds, fmt.Sprintf("Get-AuthenticodeSignature -LiteralPath '%s' | Format-List *", p.ExePath))
+		}
+	} else {
+		if p.PID > 0 {
+			cmds = append(cmds, fmt.Sprintf("sudo kill -9 %d", p.PID))
+			cmds = append(cmds, fmt.Sprintf("ls -la /proc/%d/exe /proc/%d/fd", p.PID, p.PID))
+		}
+	}
+	if len(outbound) > 0 {
+		cmds = append(cmds, buildIPBlockCmd(outbound[0].RemoteIP))
+	}
+	return cmds
+}
+
+func buildIPBlockCmd(ip string) string {
+	if runtime.GOOS == "windows" {
+		return fmt.Sprintf("netsh advfirewall firewall add rule name=\"netvigil-block-%s\" dir=out action=block remoteip=%s", ip, ip)
+	}
+	return fmt.Sprintf("sudo iptables -A OUTPUT -d %s -j DROP", ip)
+}
+
+func buildPortBlockCmd(port int, proto string) string {
+	p := strings.ToLower(strings.TrimSuffix(proto, "6"))
+	if p == "" {
+		p = "tcp"
+	}
+	if runtime.GOOS == "windows" {
+		return fmt.Sprintf("netsh advfirewall firewall add rule name=\"netvigil-block-port-%d\" dir=in action=block protocol=%s localport=%d", port, strings.ToUpper(p), port)
+	}
+	return fmt.Sprintf("sudo ufw deny %d/%s", port, p)
 }
 
 func nonEmpty(a, b string) string {

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"netguard/internal/score"
+	"netvigil/internal/score"
 )
 
 func TestJSONAndHTMLReportGeneration(t *testing.T) {
@@ -70,7 +70,7 @@ func TestJSONAndHTMLReportGeneration(t *testing.T) {
 		t.Fatalf("read HTML: %v", err)
 	}
 	htmlStr := string(rawHTML)
-	if !strings.Contains(htmlStr, "<!DOCTYPE html>") || !strings.Contains(htmlStr, "Suspicious process: evil.exe") || !strings.Contains(htmlStr, "findingsTable") {
+	if !strings.Contains(htmlStr, "<!DOCTYPE html>") || !strings.Contains(htmlStr, "Suspicious process: evil.exe") || !strings.Contains(htmlStr, "findingsList") {
 		t.Fatal("HTML report missing expected structure")
 	}
 }

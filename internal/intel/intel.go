@@ -24,7 +24,7 @@ type FeedSpec struct {
 	FileName string
 }
 
-// DefaultFeeds lists the free, maintained threat-intel feeds used by netguard update.
+// DefaultFeeds lists the free, maintained threat-intel feeds used by netvigil update.
 func DefaultFeeds() []FeedSpec {
 	return []FeedSpec{
 		{
@@ -168,7 +168,7 @@ func fetchFeed(ctx context.Context, client *http.Client, url string) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "netguard/1.0 (+https://github.com/netguard)")
+	req.Header.Set("User-Agent", "netvigil/1.0 (+https://github.com/Lunatricky/netvigil)")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

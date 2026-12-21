@@ -5,15 +5,18 @@ package local
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
-	"netguard/internal/rules"
-	"netguard/internal/score"
+	"netvigil/internal/rules"
+	"netvigil/internal/score"
 )
 
 func collectPlatform(ctx context.Context, hasher *HashCache, skipHash bool) ([]rules.Process, []rules.Socket, []rules.Persistence, []string, error) {
@@ -28,11 +31,50 @@ func collectPlatform(ctx context.Context, hasher *HashCache, skipHash bool) ([]r
 	return procs, sockets, persistence, warnings, nil
 }
 
+func readLinuxBootTime() int64 {
+	f, err := os.Open("/proc/stat")
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "btime ") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				v, _ := strconv.ParseInt(fields[1], 10, 64)
+				return v
+			}
+		}
+	}
+	return 0
+}
+
 func readLinuxProcesses(hasher *HashCache, skipHash bool) ([]rules.Process, map[string]int, map[int]string) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil, nil, nil
 	}
+	bootTime := readLinuxBootTime()
+	now := time.Now().UTC()
+	uidCache := make(map[string]string)
+	lookupUID := func(uid string) string {
+		if uid == "" {
+			return ""
+		}
+		if name, ok := uidCache[uid]; ok {
+			return name
+		}
+		u, err := user.LookupId(uid)
+		name := uid
+		if err == nil && u.Username != "" {
+			name = u.Username
+		}
+		uidCache[uid] = name
+		return name
+	}
+
 	inodeToPID := make(map[string]int)
 	pidToName := make(map[int]string)
 	var procs []rules.Process
@@ -46,14 +88,43 @@ func readLinuxProcesses(hasher *HashCache, skipHash bool) ([]rules.Process, map[
 			continue
 		}
 		pdir := filepath.Join("/proc", e.Name())
-		name, ppid := readProcStat(filepath.Join(pdir, "stat"))
+		name, ppid, startTicks := readProcStat(filepath.Join(pdir, "stat"))
 		cmdline := readProcCmdline(filepath.Join(pdir, "cmdline"))
 		exePath, _ := os.Readlink(filepath.Join(pdir, "exe"))
 		exePath = strings.TrimSuffix(exePath, " (deleted)")
+		cwd, _ := os.Readlink(filepath.Join(pdir, "cwd"))
 		if name == "" && exePath != "" {
 			name = filepath.Base(exePath)
 		}
 		pidToName[pid] = name
+
+		uid := readProcUID(filepath.Join(pdir, "status"))
+		username := lookupUID(uid)
+		serviceName := readProcSystemdService(filepath.Join(pdir, "cgroup"))
+
+		startTimeStr := ""
+		uptimeStr := ""
+		if bootTime > 0 && startTicks > 0 {
+			// Linux USER_HZ is 100 on x86_64/arm64.
+			startSec := bootTime + int64(startTicks/100)
+			st := time.Unix(startSec, 0).UTC()
+			startTimeStr = st.Format(time.RFC3339)
+			if d := now.Sub(st); d >= 0 {
+				uptimeStr = formatShortDuration(d)
+			}
+		}
+
+		var fileSize int64
+		fileMTime, fileCTime := "", ""
+		if exePath != "" {
+			if fi, err := os.Stat(exePath); err == nil && !fi.IsDir() {
+				fileSize = fi.Size()
+				fileMTime = fi.ModTime().UTC().Format(time.RFC3339)
+				if sys, ok := fi.Sys().(*syscall.Stat_t); ok {
+					fileCTime = time.Unix(int64(sys.Ctim.Sec), int64(sys.Ctim.Nsec)).UTC().Format(time.RFC3339)
+				}
+			}
+		}
 
 		// Collect socket inodes owned by this PID.
 		if fds, err := os.ReadDir(filepath.Join(pdir, "fd")); err == nil {
@@ -80,6 +151,14 @@ func readLinuxProcesses(hasher *HashCache, skipHash bool) ([]rules.Process, map[
 			Name:           name,
 			ExePath:        exePath,
 			CmdLine:        cmdline,
+			User:           username,
+			ServiceName:    serviceName,
+			StartTime:      startTimeStr,
+			Uptime:         uptimeStr,
+			FileMTime:      fileMTime,
+			FileCTime:      fileCTime,
+			FileSize:       fileSize,
+			CWD:            cwd,
 			SHA256:         sha,
 			InStandardPath: score.IsStandardSystemPath(exePath),
 		})
@@ -87,24 +166,81 @@ func readLinuxProcesses(hasher *HashCache, skipHash bool) ([]rules.Process, map[
 	return procs, inodeToPID, pidToName
 }
 
-func readProcStat(path string) (string, int) {
+func formatShortDuration(d time.Duration) string {
+	d = d.Round(time.Second)
+	if d < time.Minute {
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%dm%ds", int(d.Minutes()), int(d.Seconds())%60)
+	}
+	h := int(d.Hours())
+	m := int(d.Minutes()) % 60
+	if h >= 24 {
+		return fmt.Sprintf("%dd%dh", h/24, h%24)
+	}
+	return fmt.Sprintf("%dh%dm", h, m)
+}
+
+func readProcStat(path string) (string, int, uint64) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return "", 0
+		return "", 0, 0
 	}
 	s := string(data)
 	start := strings.IndexByte(s, '(')
 	end := strings.LastIndexByte(s, ')')
 	if start < 0 || end <= start || end+2 >= len(s) {
-		return "", 0
+		return "", 0, 0
 	}
 	name := s[start+1 : end]
 	rest := strings.Fields(s[end+2:])
 	ppid := 0
+	var startTicks uint64
 	if len(rest) >= 2 {
 		ppid, _ = strconv.Atoi(rest[1])
 	}
-	return name, ppid
+	// Field 22 in /proc/pid/stat is index 19 in rest (since field 3 state is rest[0]).
+	if len(rest) >= 20 {
+		startTicks, _ = strconv.ParseUint(rest[19], 10, 64)
+	}
+	return name, ppid, startTicks
+}
+
+func readProcUID(statusPath string) string {
+	f, err := os.Open(statusPath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "Uid:") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				return fields[1]
+			}
+		}
+	}
+	return ""
+}
+
+func readProcSystemdService(cgroupPath string) string {
+	data, err := os.ReadFile(cgroupPath)
+	if err != nil {
+		return ""
+	}
+	scanner := bufio.NewScanner(strings.NewReader(string(data)))
+	for scanner.Scan() {
+		line := scanner.Text()
+		for _, seg := range strings.Split(line, "/") {
+			if strings.HasSuffix(seg, ".service") {
+				return seg
+			}
+		}
+	}
+	return ""
 }
 
 func readProcCmdline(path string) string {
@@ -117,7 +253,6 @@ func readProcCmdline(path string) string {
 }
 
 func enrichLinuxPackages(ctx context.Context, procs []rules.Process) {
-	// Collect unique executable paths to query in one batched dpkg/rpm invocation.
 	unique := make([]string, 0)
 	seen := make(map[string]bool)
 	for _, p := range procs {
@@ -194,7 +329,6 @@ func readLinuxSockets(inodeToPID map[string]int, pidToName map[int]string) []rul
 func readLinuxPersistence(hasher *HashCache, skipHash bool) []rules.Persistence {
 	var items []rules.Persistence
 
-	// 1. /etc/crontab and /etc/cron.d/*
 	items = append(items, parseCronFile("/etc/crontab")...)
 	if cronEntries, err := os.ReadDir("/etc/cron.d"); err == nil {
 		for _, e := range cronEntries {
@@ -205,10 +339,8 @@ func readLinuxPersistence(hasher *HashCache, skipHash bool) []rules.Persistence 
 		}
 	}
 
-	// 2. /etc/systemd/system/*.service
 	items = append(items, parseSystemdDir("/etc/systemd/system", "systemd-system", hasher, skipHash)...)
 
-	// 3. User systemd and XDG autostart
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		items = append(items, parseSystemdDir(filepath.Join(home, ".config", "systemd", "user"), "systemd-user", hasher, skipHash)...)
 		items = append(items, parseAutostartDir(filepath.Join(home, ".config", "autostart"), hasher, skipHash)...)
@@ -230,7 +362,6 @@ func parseCronFile(path string) []rules.Persistence {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		// Skip environment variable assignments like PATH=...
 		if !strings.HasPrefix(line, "@") && strings.Contains(strings.Fields(line)[0], "=") {
 			continue
 		}

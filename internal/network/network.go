@@ -17,9 +17,9 @@ import (
 	"sync"
 	"time"
 
-	"netguard/internal/baseline"
-	"netguard/internal/rules"
-	"netguard/internal/score"
+	"netvigil/internal/baseline"
+	"netvigil/internal/rules"
+	"netvigil/internal/score"
 )
 
 // Options configures a LAN/NAT network scan.
@@ -44,6 +44,7 @@ type HostResult struct {
 	IP       string       `json:"ip"`
 	Hostname string       `json:"hostname,omitempty"`
 	MAC      string       `json:"mac,omitempty"`
+	Vendor   string       `json:"vendor,omitempty"`
 	Ports    []PortResult `json:"ports"`
 }
 
@@ -140,7 +141,6 @@ func ParsePortsSpec(spec string) ([]int, error) {
 }
 
 // DetectLocalSubnets returns private IPv4 subnets on active non-loopback interfaces.
-// Networks broader than /24 are clamped to a /24 around the local IP for safe default scanning.
 func DetectLocalSubnets() ([]netip.Prefix, error) {
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -209,14 +209,13 @@ func ExpandIPv4Hosts(pref netip.Prefix) []netip.Addr {
 	for addr := pref.Addr(); pref.Contains(addr); addr = addr.Next() {
 		hosts = append(hosts, addr)
 	}
-	// Trim network & broadcast addresses for subnets with >= 4 addresses (/30 and wider).
 	if len(hosts) >= 4 {
 		hosts = hosts[1 : len(hosts)-1]
 	}
 	return hosts
 }
 
-// Run executes host discovery, port scanning, banner grabbing, and UPnP IGD checks.
+// Run executes host discovery, port scanning, banner grabbing, OUI lookup, and UPnP IGD checks.
 func Run(ctx context.Context, opts Options) (*Result, error) {
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = 64
@@ -247,8 +246,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	arpTable := readARPTable(ctx)
 	candidates := ExpandIPv4Hosts(pref)
 
-	// 1. Discover active hosts via ARP table + fast TCP probes.
-	activeSet := make(map[string]string) // ip -> mac
+	activeSet := make(map[string]string)
 	for ip, mac := range arpTable {
 		if addr, err := netip.ParseAddr(ip); err == nil && pref.Contains(addr) {
 			activeSet[ip] = mac
@@ -280,14 +278,12 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 	wg.Wait()
 
-	// Refresh ARP table after probing in case kernel learned new neighbors.
 	for ip, mac := range readARPTable(ctx) {
 		if _, ok := activeSet[ip]; ok && activeSet[ip] == "" {
 			activeSet[ip] = mac
 		}
 	}
 
-	// 2. Scan ports + grab banners + reverse DNS on each active host.
 	activeIPs := make([]string, 0, len(activeSet))
 	for ip := range activeSet {
 		activeIPs = append(activeIPs, ip)
@@ -303,22 +299,24 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 
 	for _, ip := range activeIPs {
 		hostname := reverseDNS(ctx, ip, 600*time.Millisecond)
+		mac := activeSet[ip]
+		vendor := LookupOUIVendor(mac)
 		openPorts := scanHostPorts(ctx, ip, ports, opts.Concurrency, opts.Timeout)
 		hr := HostResult{
 			IP:       ip,
 			Hostname: hostname,
-			MAC:      activeSet[ip],
+			MAC:      mac,
+			Vendor:   vendor,
 			Ports:    openPorts,
 		}
 		hosts = append(hosts, hr)
 		for _, pr := range openPorts {
-			if f := rules.EvaluateLANPort(hostname, ip, pr.Port, pr.Service, pr.Banner); f != nil {
+			if f := rules.EvaluateLANPort(hostname, ip, mac, vendor, pr.Port, pr.Service, pr.Banner); f != nil {
 				findings = append(findings, *f)
 			}
 		}
 	}
 
-	// 3. UPnP IGD check (best-effort, fails gracefully).
 	var upnpMappings []UPnPMapping
 	if !opts.SkipUPnP {
 		mappings, upnpWarn := DiscoverUPnPMappings(ctx, 2*time.Second)
@@ -360,7 +358,6 @@ func probeHost(ctx context.Context, ip string, timeout time.Duration) bool {
 			conn.Close()
 			return true
 		}
-		// A TCP RST ("connection refused") proves the host is alive on the LAN.
 		if strings.Contains(strings.ToLower(err.Error()), "refused") {
 			return true
 		}
@@ -411,7 +408,7 @@ func grabBanner(conn net.Conn, port int, timeout time.Duration) string {
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 	switch port {
 	case 80, 3000, 5000, 8000, 8080, 9000, 9200:
-		_, _ = io.WriteString(conn, "HEAD / HTTP/1.0\nHost: localhost\n\n")
+		_, _ = io.WriteString(conn, "HEAD / HTTP/1.0\r\nHost: localhost\r\n\r\n")
 		reader := bufio.NewReader(io.LimitReader(conn, 2048))
 		var statusLine, serverHeader string
 		for i := 0; i < 16; i++ {
@@ -436,7 +433,7 @@ func grabBanner(conn net.Conn, port int, timeout time.Duration) string {
 		}
 		return statusLine
 	case 6379:
-		_, _ = io.WriteString(conn, "PING\n")
+		_, _ = io.WriteString(conn, "PING\r\n")
 	}
 	buf := make([]byte, 256)
 	n, _ := conn.Read(buf)
@@ -486,11 +483,11 @@ func readARPTable(ctx context.Context) map[string]string {
 	}
 	tctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	raw, err := exec.CommandContext(tctx, "arp", "-a").Output()
+	rawOut, err := exec.CommandContext(tctx, "arp", "-a").Output()
 	if err != nil {
 		return out
 	}
-	scanner := bufio.NewScanner(strings.NewReader(string(raw)))
+	scanner := bufio.NewScanner(strings.NewReader(string(rawOut)))
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
 		var ip, mac string
@@ -527,6 +524,7 @@ func (r *Result) ToBaselineSnapshot() baseline.Baseline {
 			IP:       h.IP,
 			Hostname: h.Hostname,
 			MAC:      h.MAC,
+			Vendor:   h.Vendor,
 			Ports:    ports,
 		})
 	}

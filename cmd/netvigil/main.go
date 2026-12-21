@@ -5,29 +5,34 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
-	"netguard/internal/allowlist"
-	"netguard/internal/baseline"
-	"netguard/internal/intel"
-	"netguard/internal/local"
-	"netguard/internal/network"
-	"netguard/internal/report"
-	"netguard/internal/score"
+	"netvigil/internal/allowlist"
+	"netvigil/internal/baseline"
+	"netvigil/internal/intel"
+	"netvigil/internal/local"
+	"netvigil/internal/network"
+	"netvigil/internal/report"
+	"netvigil/internal/score"
+	"netvigil/internal/ui"
+	"netvigil/internal/watchdog"
 )
 
-const version = "1.0.0"
+const version = "1.1.0"
 
 func defaultDataDir() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return ".netguard"
+		return ".netvigil"
 	}
-	return filepath.Join(home, ".netguard")
+	return filepath.Join(home, ".netvigil")
 }
 
 func main() {
@@ -45,12 +50,18 @@ func main() {
 		err = runLocal(args)
 	case "net":
 		err = runNet(args)
+	case "ui":
+		err = runUI(args)
+	case "watch":
+		err = runWatch(args)
 	case "update":
 		err = runUpdate(args)
 	case "baseline":
 		err = runBaseline(args)
 	case "allow":
 		err = runAllow(args)
+	case "trust-dir":
+		err = runTrustDir(args)
 	case "version", "-v", "--version":
 		runVersion(args)
 	case "help", "-h", "--help":
@@ -68,17 +79,20 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Printf(`netguard v%s — Cross-platform local & LAN/NAT security auditor
+	fmt.Printf(`netvigil v%s — Cross-platform local & LAN/NAT security auditor + watchdog
 
 Usage:
-  netguard local    [flags]   Per-machine process, socket, persistence & threat-intel audit
-  netguard net      [flags]   LAN/NAT host discovery, port scan, banners & UPnP gateway check
-  netguard update   [flags]   Download and cache free threat-intelligence feeds
-  netguard baseline show <path>
-  netguard allow    <add|list|remove> [flags]
-  netguard version  [flags]   Show version, build target, and data directory
+  netvigil local     [flags]   Per-machine process, socket, persistence & provenance audit
+  netvigil net       [flags]   LAN/NAT host discovery, port scan, OUI vendor, banners & UPnP check
+  netvigil ui        [flags]   Launch local loopback web dashboard (http://127.0.0.1:7420)
+  netvigil watch     [flags]   Run periodic or one-shot watchdog monitoring with alerts.jsonl
+  netvigil update    [flags]   Download and cache free threat-intelligence feeds
+  netvigil baseline  show <path>
+  netvigil allow     <add|list|remove> [flags]   Pin exact SHA-256 + path allowlist entries
+  netvigil trust-dir <add|list|remove> [flags]   Manage trusted dev folders
+  netvigil version   [flags]   Show version, build target, and data directory
 
-Run "netguard <subcommand> --help" for detailed flags.
+Run "netvigil <subcommand> --help" for detailed flags.
 `, version)
 }
 
@@ -86,8 +100,148 @@ func runVersion(args []string) {
 	fs := flag.NewFlagSet("version", flag.ExitOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "Directory for cached intel and allowlist")
 	_ = fs.Parse(args)
-	fmt.Printf("netguard %s (%s/%s, %s)\n", version, runtime.GOOS, runtime.GOARCH, runtime.Version())
+	fmt.Printf("netvigil %s (%s/%s, %s)\n", version, runtime.GOOS, runtime.GOARCH, runtime.Version())
 	fmt.Printf("data-dir: %s\n", *dataDir)
+}
+
+func runUI(args []string) error {
+	fs := flag.NewFlagSet("ui", flag.ContinueOnError)
+	addr := fs.String("addr", "127.0.0.1:7420", "Loopback listen address (127.0.0.1, ::1, or localhost only)")
+	noOpen := fs.Bool("no-open", false, "Do not automatically open the browser")
+	cidr := fs.String("cidr", "", "Optional default LAN CIDR for network scans")
+	dataDir := fs.String("data-dir", defaultDataDir(), "Directory for cached intel, allowlist, and alerts")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	srv, err := ui.NewServer(ctx, ui.Options{
+		Addr:    *addr,
+		DataDir: *dataDir,
+		CIDR:    *cidr,
+		Version: version,
+	})
+	if err != nil {
+		return err
+	}
+
+	httpServer := &http.Server{
+		Addr:              *addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	url := "http://" + *addr + "/"
+	fmt.Printf("netvigil UI v%s listening on %s (loopback-only, CSRF-protected)\n", version, url)
+	fmt.Println("Press Ctrl+C to stop.")
+	if !*noOpen {
+		go func() {
+			time.Sleep(250 * time.Millisecond)
+			ui.OpenBrowser(url)
+		}()
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case <-ctx.Done():
+		srv.StopWatchdog()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return httpServer.Shutdown(shutCtx)
+	case err := <-errCh:
+		srv.StopWatchdog()
+		return err
+	}
+}
+
+func runWatch(args []string) error {
+	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
+	dataDir := fs.String("data-dir", defaultDataDir(), "Directory for baselines, intel, allowlist, and alerts.jsonl")
+	interval := fs.Duration("interval", 15*time.Minute, "Check interval (minimum 1m)")
+	mode := fs.String("mode", "both", "Scan mode: both, local, or net")
+	cidr := fs.String("cidr", "", "Optional LAN CIDR for network checks")
+	once := fs.Bool("once", false, "Run one check and exit")
+	notify := fs.Bool("notify", false, "Send best-effort desktop notifications on new alerts")
+	webhook := fs.String("webhook", "", "Optional webhook URL for JSON POST on new alerts")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *interval < time.Minute {
+		return errors.New("--interval must be at least 1m")
+	}
+	m := strings.ToLower(strings.TrimSpace(*mode))
+	if m != "both" && m != "local" && m != "net" {
+		return fmt.Errorf("invalid --mode %q (expected both, local, or net)", *mode)
+	}
+
+	eng := watchdog.NewEngine(watchdog.Config{
+		DataDir:    *dataDir,
+		Interval:   *interval,
+		Mode:       m,
+		CIDR:       *cidr,
+		Notify:     *notify,
+		WebhookURL: *webhook,
+	})
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	printTick := func(tr watchdog.TickResult) {
+		fmt.Printf("[%s] Watchdog tick: new_alerts=%d suppressed=%d max_risk=%d initialized=%v\n",
+			tr.RanAt.Format(time.RFC3339), len(tr.NewAlerts), tr.Suppressed, tr.RiskScore, tr.Initialized)
+		for _, a := range tr.NewAlerts {
+			fmt.Printf("  [%s] (%s) %s — %s\n", a.Severity, a.Category, a.Title, a.Summary)
+		}
+		for _, w := range tr.Warnings {
+			fmt.Printf("  ! %s\n", w)
+		}
+	}
+
+	if *once {
+		tr, err := eng.RunOnce(ctx)
+		if err != nil {
+			return err
+		}
+		printTick(tr)
+		return nil
+	}
+
+	fmt.Printf("netvigil watch v%s started (mode=%s, interval=%s, alerts=%s)\n",
+		version, m, *interval, watchdog.AlertsPath(*dataDir))
+	fmt.Println("Press Ctrl+C to stop.")
+
+	tr, err := eng.RunOnce(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Watchdog tick error: %v\n", err)
+	} else {
+		printTick(tr)
+	}
+
+	ticker := time.NewTicker(*interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			fmt.Println("Watchdog stopped.")
+			return nil
+		case <-ticker.C:
+			tr, err := eng.RunOnce(ctx)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Watchdog tick error: %v\n", err)
+			} else {
+				printTick(tr)
+			}
+		}
+	}
 }
 
 func runUpdate(args []string) error {
@@ -119,7 +273,7 @@ func runUpdate(args []string) error {
 func runLocal(args []string) error {
 	fs := flag.NewFlagSet("local", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "Directory for cached intel and allowlist")
-	vtKey := fs.String("vt-key", os.Getenv("NETGUARD_VT_API_KEY"), "Optional VirusTotal v3 API key (hash-only lookup)")
+	vtKey := fs.String("vt-key", os.Getenv("NETVIGIL_VT_API_KEY"), "Optional VirusTotal v3 API key (hash-only lookup)")
 	vtLimit := fs.Int("vt-limit", 4, "Maximum unknown Medium/High hashes to query on VirusTotal")
 	skipHash := fs.Bool("skip-hash", false, "Skip SHA-256 hashing of executables (faster, less thorough)")
 	saveBase := fs.String("save-baseline", "", "Save a baseline snapshot to this path")
@@ -138,14 +292,17 @@ func runLocal(args []string) error {
 	if err != nil {
 		return fmt.Errorf("load allowlist: %w", err)
 	}
+	trustedDirs := al.TrustedDirPaths()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
 	res, err := local.Run(ctx, local.Options{
-		VTAPIKey: *vtKey,
-		VTLimit:  *vtLimit,
-		SkipHash: *skipHash,
+		VTAPIKey:    *vtKey,
+		VTLimit:     *vtLimit,
+		SkipHash:    *skipHash,
+		TrustedDirs: trustedDirs,
+		ResolveDNS:  true,
 	}, db)
 	if err != nil {
 		return err
@@ -153,7 +310,7 @@ func runLocal(args []string) error {
 
 	ips, cidrs, hashes := db.TotalIndicators()
 	if ips+cidrs+hashes == 0 {
-		res.Warnings = append(res.Warnings, "No threat-intel cache loaded. Run \"netguard update\" to download IP/CIDR/hash feeds.")
+		res.Warnings = append(res.Warnings, "No threat-intel cache loaded. Run \"netvigil update\" to download IP/CIDR/hash feeds.")
 	}
 
 	findings := append([]score.Finding(nil), res.Findings...)
@@ -167,7 +324,7 @@ func runLocal(args []string) error {
 		if prev.Local == nil {
 			return fmt.Errorf("baseline %s does not contain a local snapshot (mode=%s)", *diffBase, prev.Mode)
 		}
-		diffFindings := baseline.DiffLocal(*prev.Local, *currBase.Local)
+		diffFindings := baseline.DiffLocalWithTrustedDirs(*prev.Local, *currBase.Local, trustedDirs)
 		findings = append(findings, diffFindings...)
 	}
 
@@ -291,6 +448,10 @@ func runNet(args []string) error {
 			if mac == "" {
 				mac = "-"
 			}
+			vendor := h.Vendor
+			if vendor == "" {
+				vendor = "-"
+			}
 			var portStrs []string
 			for _, p := range h.Ports {
 				if p.Banner != "" {
@@ -299,7 +460,7 @@ func runNet(args []string) error {
 					portStrs = append(portStrs, fmt.Sprintf("%d/%s", p.Port, p.Service))
 				}
 			}
-			fmt.Printf("  %-15s  %-24s  %-17s  ports: %s\n", h.IP, name, mac, strings.Join(portStrs, ", "))
+			fmt.Printf("  %-15s  %-22s  %-17s  %-18s  ports: %s\n", h.IP, name, mac, vendor, strings.Join(portStrs, ", "))
 		}
 	}
 
@@ -320,7 +481,7 @@ func runNet(args []string) error {
 
 func runBaseline(args []string) error {
 	if len(args) < 2 || strings.ToLower(args[0]) != "show" {
-		return errors.New("usage: netguard baseline show <path>")
+		return errors.New("usage: netvigil baseline show <path>")
 	}
 	b, err := baseline.Load(args[1])
 	if err != nil {
@@ -332,7 +493,7 @@ func runBaseline(args []string) error {
 
 func runAllow(args []string) error {
 	if len(args) < 1 {
-		return errors.New("usage: netguard allow <add|list|remove> [flags]")
+		return errors.New("usage: netvigil allow <add|list|remove> [flags]")
 	}
 	action := strings.ToLower(args[0])
 	rest := args[1:]
@@ -360,12 +521,6 @@ func runAllow(args []string) error {
 			return err
 		}
 		fmt.Printf("Added allowlist entry %s\n  sha256: %s\n  path:   %s\n", entry.ID, entry.SHA256, entry.Path)
-		if entry.Signer != "" {
-			fmt.Printf("  signer: %s\n", entry.Signer)
-		}
-		if entry.Note != "" {
-			fmt.Printf("  note:   %s\n", entry.Note)
-		}
 		return nil
 
 	case "list":
@@ -401,7 +556,7 @@ func runAllow(args []string) error {
 			return err
 		}
 		if fs.NArg() < 1 {
-			return errors.New("usage: netguard allow remove [--data-dir <dir>] <id>")
+			return errors.New("usage: netvigil allow remove [--data-dir <dir>] <id>")
 		}
 		id := fs.Arg(0)
 		store, err := allowlist.Load(*dataDir)
@@ -419,5 +574,88 @@ func runAllow(args []string) error {
 
 	default:
 		return fmt.Errorf("unknown allow subcommand %q (expected add, list, or remove)", action)
+	}
+}
+
+func runTrustDir(args []string) error {
+	if len(args) < 1 {
+		return errors.New("usage: netvigil trust-dir <add|list|remove> [flags]")
+	}
+	action := strings.ToLower(args[0])
+	rest := args[1:]
+
+	switch action {
+	case "add":
+		fs := flag.NewFlagSet("trust-dir add", flag.ContinueOnError)
+		dataDir := fs.String("data-dir", defaultDataDir(), "Directory for allowlist")
+		reason := fs.String("reason", "", "Optional reason for trusting this dev directory")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: netvigil trust-dir add [--reason \"...\"] <path>")
+		}
+		dirPath := fs.Arg(0)
+		store, err := allowlist.Load(*dataDir)
+		if err != nil {
+			return err
+		}
+		td, err := store.AddTrustedDir(dirPath, *reason)
+		if err != nil {
+			return err
+		}
+		if err := store.Save(*dataDir); err != nil {
+			return err
+		}
+		fmt.Printf("Added trusted dev directory: %s\n", td.Path)
+		return nil
+
+	case "list":
+		fs := flag.NewFlagSet("trust-dir list", flag.ContinueOnError)
+		dataDir := fs.String("data-dir", defaultDataDir(), "Directory for allowlist")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		store, err := allowlist.Load(*dataDir)
+		if err != nil {
+			return err
+		}
+		if len(store.TrustedDirs) == 0 {
+			fmt.Println("No trusted dev directories configured.")
+			return nil
+		}
+		for _, td := range store.TrustedDirs {
+			fmt.Printf("%s", td.Path)
+			if td.Reason != "" {
+				fmt.Printf("  (%s)", td.Reason)
+			}
+			fmt.Println()
+		}
+		return nil
+
+	case "remove":
+		fs := flag.NewFlagSet("trust-dir remove", flag.ContinueOnError)
+		dataDir := fs.String("data-dir", defaultDataDir(), "Directory for allowlist")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: netvigil trust-dir remove <path>")
+		}
+		store, err := allowlist.Load(*dataDir)
+		if err != nil {
+			return err
+		}
+		if !store.RemoveTrustedDir(fs.Arg(0)) {
+			return fmt.Errorf("trusted dev directory %q not found", fs.Arg(0))
+		}
+		if err := store.Save(*dataDir); err != nil {
+			return err
+		}
+		fmt.Printf("Removed trusted dev directory: %s\n", fs.Arg(0))
+		return nil
+
+	default:
+		return fmt.Errorf("unknown trust-dir subcommand %q (expected add, list, or remove)", action)
 	}
 }
