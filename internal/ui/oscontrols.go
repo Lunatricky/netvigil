@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -151,10 +153,89 @@ func (s *Server) handleOSControlsRevert(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	for _, h := range hist {
+		if h.ID == body.ChangeID && h.Kind == oscontrols.KindProcessSuspend {
+			if pid, err := strconv.Atoi(h.TargetID); err == nil {
+				s.mu.Lock()
+				delete(s.suspendedPIDs, pid)
+				s.mu.Unlock()
+			}
+			break
+		}
+	}
 	s.act.finish(id, true, "Reverted "+body.ChangeID)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":       true,
-		"controls": ctrls,
-		"history":  hist,
+		"ok":             true,
+		"controls":       ctrls,
+		"history":        hist,
+		"suspended_pids": s.suspendedPIDList(),
+	})
+}
+
+func (s *Server) suspendedPIDList() []int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]int, 0, len(s.suspendedPIDs))
+	for pid := range s.suspendedPIDs {
+		out = append(out, pid)
+	}
+	sort.Ints(out)
+	return out
+}
+
+func (s *Server) handleSuspend(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		PID         int    `json:"pid"`
+		ProcessName string `json:"process_name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if err := oscontrols.CanFreezeProcess(body.PID, body.ProcessName); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := oscontrols.SuspendProcess(body.PID); err != nil {
+		writeJSONError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	s.mu.Lock()
+	s.suspendedPIDs[body.PID] = true
+	s.mu.Unlock()
+	rec, _ := oscontrols.RecordProcessSuspend(s.opts.DataDir, body.PID, body.ProcessName)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"message":        fmt.Sprintf("Frozen %s (PID %d)", body.ProcessName, body.PID),
+		"suspended_pids": s.suspendedPIDList(),
+		"change":         rec,
+	})
+}
+
+func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		PID int `json:"pid"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if body.PID <= 0 {
+		writeJSONError(w, http.StatusBadRequest, "valid pid is required")
+		return
+	}
+	if err := oscontrols.ResumeProcess(body.PID); err != nil {
+		writeJSONError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	s.mu.Lock()
+	delete(s.suspendedPIDs, body.PID)
+	s.mu.Unlock()
+	hist, _ := oscontrols.MarkProcessResumed(s.opts.DataDir, body.PID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"message":        fmt.Sprintf("Resumed PID %d", body.PID),
+		"suspended_pids": s.suspendedPIDList(),
+		"history":        hist,
 	})
 }

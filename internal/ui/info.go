@@ -39,5 +39,6 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	info := systemInfo()
 	info["version"] = s.opts.Version
+	info["suspended_pids"] = s.suspendedPIDList()
 	writeJSON(w, http.StatusOK, info)
 }

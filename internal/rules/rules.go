@@ -650,6 +650,45 @@ func EvaluateLocalWithOptions(procs []Process, sockets []Socket, persistence []P
 		})
 	}
 
+	// 1b. Evaluate suspicious parent-child process spawns across ALL processes
+	// (even child processes with zero open network sockets).
+	for _, p := range procs {
+		parent, hasParent := procByPID[p.PPID]
+		if !hasParent {
+			continue
+		}
+		anc := score.BuildAncestry(p.PID, lookupAnc)
+		sigs, title, summary := evaluateSuspiciousSpawn(p, parent, anc)
+		if len(sigs) == 0 {
+			continue
+		}
+		pts, sev, reasons := score.Evaluate(sigs)
+		trustedDir, _ := matchTrustedDir(p.ExePath)
+		triggers := linkPersistence(p)
+		prov := buildProcProvenance(p, triggers, "", "", trustedDir)
+		prov.IsVerifiedOS = false
+		prov.Category = score.Category(false, p.Meta.SignatureStatus, p.PackageOwner, p.Meta.Publisher)
+		findings = append(findings, score.Finding{
+			ID:         nextID("spawn"),
+			Category:   "process",
+			Severity:   sev,
+			Score:      pts,
+			Title:      title,
+			Summary:    summary,
+			Reasons:    reasons,
+			Signals:    sigs,
+			Provenance: prov,
+			Target: score.Target{
+				PID:         p.PID,
+				ProcessName: p.Name,
+				Path:        p.ExePath,
+				CmdLine:     truncate(p.CmdLine, 400),
+				SHA256:      p.SHA256,
+				Signer:      p.Signer,
+			},
+		})
+	}
+
 	// 2. Evaluate risky non-loopback listening sockets (ALWAYS alerts even for trusted dev folders).
 	seenListeners := make(map[string]bool)
 	for _, s := range sockets {

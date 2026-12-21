@@ -44,17 +44,18 @@ type Options struct {
 
 // Server serves the embedded netvigil dashboard on loopback with CSRF protection.
 type Server struct {
-	opts      Options
-	token     string
-	act       activityTracker
-	mu        sync.RWMutex
-	lastLocal *local.Result
-	lastNet   *network.Result
-	diffLocal []score.Finding
-	diffNet   []score.Finding
-	wd        *watchdog.Engine
-	mux       *http.ServeMux
-	baseCtx   context.Context
+	opts          Options
+	token         string
+	act           activityTracker
+	mu            sync.RWMutex
+	lastLocal     *local.Result
+	lastNet       *network.Result
+	diffLocal     []score.Finding
+	diffNet       []score.Finding
+	suspendedPIDs map[int]bool
+	wd            *watchdog.Engine
+	mux           *http.ServeMux
+	baseCtx       context.Context
 }
 
 // ValidateLoopbackAddr strictly refuses non-loopback bind addresses.
@@ -91,7 +92,7 @@ func NewServer(ctx context.Context, opts Options) (*Server, error) {
 		return nil, fmt.Errorf("generate session token: %w", err)
 	}
 	if opts.Version == "" {
-		opts.Version = "1.4.0"
+		opts.Version = "1.5.0"
 	}
 	wd := watchdog.NewEngine(watchdog.Config{
 		DataDir:  opts.DataDir,
@@ -100,11 +101,12 @@ func NewServer(ctx context.Context, opts Options) (*Server, error) {
 		CIDR:     opts.CIDR,
 	})
 	s := &Server{
-		opts:    opts,
-		token:   tok,
-		wd:      wd,
-		mux:     http.NewServeMux(),
-		baseCtx: ctx,
+		opts:          opts,
+		token:         tok,
+		wd:            wd,
+		mux:           http.NewServeMux(),
+		baseCtx:       ctx,
+		suspendedPIDs: make(map[int]bool),
 	}
 	s.registerRoutes()
 	return s, nil
@@ -154,6 +156,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/trusted-dirs/add", s.requirePOSTCSRF(s.handleTrustedDirAdd))
 	s.mux.HandleFunc("/api/trusted-dirs/remove", s.requirePOSTCSRF(s.handleTrustedDirRemove))
 	s.mux.HandleFunc("/api/action/kill", s.requirePOSTCSRF(s.handleKill))
+	s.mux.HandleFunc("/api/action/suspend", s.requirePOSTCSRF(s.handleSuspend))
+	s.mux.HandleFunc("/api/action/resume", s.requirePOSTCSRF(s.handleResume))
 	s.mux.HandleFunc("/api/action/block-ip", s.requirePOSTCSRF(s.handleBlockIP))
 	s.mux.HandleFunc("/api/action/block-port", s.requirePOSTCSRF(s.handleBlockPort))
 	s.mux.HandleFunc("/api/watchdog/start", s.requirePOSTCSRF(s.handleWatchdogStart))
@@ -347,6 +351,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"exe_path":        sys["exe_path"],
 		"os":              sys["os"],
 		"admin_command":   sys["admin_command"],
+		"suspended_pids":  s.suspendedPIDList(),
 	})
 }
 

@@ -130,6 +130,8 @@ var actionLabels = map[string]string{
 	"/api/watchdog/start": "Start watchdog", "/api/watchdog/stop": "Stop watchdog",
 	"/api/watchdog/ack": "Acknowledge alerts", "/api/watchdog/accept-baseline": "Accept into baseline",
 	"/api/oscontrols/open-settings": "Open OS Settings",
+	"/api/action/suspend":           "Freeze process",
+	"/api/action/resume":            "Resume process",
 }
 
 func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {

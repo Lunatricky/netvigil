@@ -188,6 +188,18 @@ function renderFindings() {
     if (t.path && parentFolder(t.path)) {
       actions.push('<button class="btn btn-sm" onclick="trustParentDir(' + idx + ', this)">Trust Parent Dev Folder</button>');
     }
+    const isFrozen = t.pid > 4 && Array.isArray(STATE.suspended_pids) && STATE.suspended_pids.includes(t.pid);
+    if (t.pid > 4 && !p.is_verified_os) {
+      if (isFrozen) {
+        actions.push('<button class="btn btn-primary btn-sm" onclick="resumeProcess(' + t.pid + ', this)">▶ Resume Process</button>');
+      } else {
+        actions.push('<button class="btn btn-sm btn-freeze"' +
+          (adminNeeded() ? ' title="Requires Administrator — freezes all threads of this process (reversible)"' : ' title="Suspend all threads of this process while you inspect it (reversible)"') +
+          ' onclick="suspendProcess(' + t.pid + ', ' + esc(JSON.stringify(t.process_name || 'process')) + ', this)">❄ Freeze Process' +
+          (adminNeeded() ? ' <span class="admin-req">🛡</span>' : '') +
+          '</button>');
+      }
+    }
     if (t.pid > 1) {
       actions.push('<button class="btn btn-sm btn-danger" onclick="promptKill(' + idx + ')">Kill Process</button>');
     }
@@ -211,6 +223,7 @@ function renderFindings() {
       '<div class="f-head" onclick="this.parentElement.classList.toggle(\'open\')">' +
         '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
           '<span class="badge ' + sevCls + '">' + esc(f.severity) + ' · ' + f.score + '</span>' +
+          (isFrozen ? '<span class="badge frozen-pill">❄ FROZEN</span>' : '') +
           '<span class="badge b-tag">' + esc(f.category) + '</span>' +
           scopeBadge +
           (f.allowlisted ? '<span class="badge b-tag">ALLOWLISTED</span>' : '') +
@@ -219,6 +232,7 @@ function renderFindings() {
       '</div>' +
       '<div class="f-body">' +
         '<div class="muted">' + esc(f.summary) + '</div>' +
+        (f.category === 'process' && t.cmdline ? '<div class="cmdline-callout mono"><strong>Command Line:</strong> ' + esc(t.cmdline) + '</div>' : '') +
         '<ul>' + (f.reasons || []).map(r => '<li class="muted">' + esc(r) + '</li>').join('') + '</ul>' +
         '<div class="grid2">' +
           '<div class="box"><h4>Who Opened It</h4>' +
@@ -693,8 +707,8 @@ function renderOSControls() {
     } else {
       hlist.innerHTML = hist.map(h => {
         const when = h.timestamp ? new Date(h.timestamp).toLocaleString() : '';
-        const kindLbl = h.kind === 'firewall_block' ? 'Firewall Block' : 'OS Control';
-        const revLbl = h.kind === 'firewall_block' ? 'Revert (Unblock)' : 'Revert';
+        const kindLbl = h.kind === 'firewall_block' ? 'Firewall Block' : (h.kind === 'process_suspend' ? 'Process Frozen' : 'OS Control');
+        const revLbl = h.kind === 'firewall_block' ? 'Revert (Unblock)' : (h.kind === 'process_suspend' ? 'Resume Process' : 'Revert');
         const statusPill = h.reverted
           ? '<span class="badge st-na">Reverted</span>'
           : '<span class="badge st-on">Active</span>';
@@ -752,6 +766,24 @@ window.revertChange = function(changeId, btn) {
     renderOSControls();
     return 'Reverted change ' + changeId;
   }, { tracked: true, title: 'Revert change' });
+};
+
+window.suspendProcess = function(pid, name, btn) {
+  return runAction(btn, 'Freezing…', async () => {
+    const r = await apiPost('/api/action/suspend', { pid, process_name: name || '' });
+    if (r.suspended_pids && STATE) STATE.suspended_pids = r.suspended_pids;
+    loadOSControls().catch(() => {});
+    return r.message || ('Frozen PID ' + pid);
+  });
+};
+
+window.resumeProcess = function(pid, btn) {
+  return runAction(btn, 'Resuming…', async () => {
+    const r = await apiPost('/api/action/resume', { pid });
+    if (r.suspended_pids && STATE) STATE.suspended_pids = r.suspended_pids;
+    loadOSControls().catch(() => {});
+    return r.message || ('Resumed PID ' + pid);
+  });
 };
 
 window.manageOSControl = async function(id) {

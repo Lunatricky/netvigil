@@ -432,6 +432,21 @@ func Revert(ctx context.Context, dataDir, changeID string) ([]Control, []ChangeR
 			PreviousState: target.NewState,
 			NewState:      target.PreviousState,
 		}
+	case KindProcessSuspend:
+		pid, err := strconv.Atoi(strings.TrimSpace(target.TargetID))
+		if err != nil || pid <= 0 {
+			return nil, nil, fmt.Errorf("invalid suspended PID %q", target.TargetID)
+		}
+		if err := ResumeProcess(pid); err != nil {
+			return nil, nil, err
+		}
+		revertRec = ChangeRecord{
+			Kind:          KindProcessSuspend,
+			TargetID:      target.TargetID,
+			Label:         fmt.Sprintf("Resumed: %s", target.Label),
+			PreviousState: "suspended",
+			NewState:      "running",
+		}
 	case KindFirewallBlock:
 		if err := revertFirewallBlockPlatform(ctx, target.TargetID); err != nil {
 			return nil, nil, err
